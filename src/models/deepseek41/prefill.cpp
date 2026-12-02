@@ -19,6 +19,7 @@
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/ops.hpp"
 #include "models/deepseek41/prefill_ffn.hpp"
+#include "models/deepseek41/prefill_plan.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/on_device.hpp"
 
@@ -329,9 +330,16 @@ private:
         }
         for (size_t p0 = 0, q = 0; p0 < nr; p0 += piece, ++q) {
             const size_t np = std::min(piece, nr - p0);
-            float* const rows_f = base + (q & 1) * piece * 256;
+            const size_t slot = q & 1;
+            float* const rows_f = base + slot * piece * 256;
             const auto slot0 = std::chrono::steady_clock::now();
-            DS_CUDA(cudaEventSynchronize(cd.stage_host[q & 1]));
+            const int prev = stage_host_card_[slot];
+            if (prev == card) {
+                DS_CUDA(cudaEventSynchronize(cd.stage_host[slot]));
+            } else if (prev >= 0) {
+                core::OnDevice prev_here(dev_[(size_t) prev]);
+                DS_CUDA(cudaEventSynchronize(cd_[(size_t) prev].stage_host[slot]));
+            }
             auto dequant = [&](size_t r0, size_t r1) {
                 for (size_t r = r0; r < r1; ++r)
                     engram_row_f32(en.type, en.row_values, raw(cur, k) + (p0 + r) * en.row_bytes, rows_f + r * 256);
@@ -348,7 +356,8 @@ private:
             t.dequant += ms_since(dq0, dq1);
             DS_CUDA(cudaMemcpyAsync(cd.rows_all + p0 * 256, rows_f, np * 256 * sizeof(float), cudaMemcpyHostToDevice,
                                     cd.stage_st));
-            DS_CUDA(cudaEventRecord(cd.stage_host[q & 1], cd.stage_st));
+            DS_CUDA(cudaEventRecord(cd.stage_host[slot], cd.stage_st));
+            stage_host_card_[slot] = card;
             t.host += ms_since(slot0, std::chrono::steady_clock::now()) - ms_since(dq0, dq1);
         }
         DS_CUDA(cudaEventRecord(cd.stage_ready, cd.stage_st));
@@ -398,8 +407,11 @@ private:
         return t ? (const float*) t->ptr : nullptr;
     }
     void sync_streams() {
-        cudaStreamSynchronize(st_[0]);
-        if (nc_ > 1) cudaStreamSynchronize(st_[1]);
+        for (int c = 0; c < nc_; ++c) {
+            core::OnDevice here(dev_[(size_t) c]);
+            if (st_[c]) cudaStreamSynchronize(st_[c]);
+            if (cd_[c].stage_st) cudaStreamSynchronize(cd_[c].stage_st);
+        }
     }
 
     // The chunk's rows and the last FFN's pre-mix cross to card 1, which runs layer `xcut_` on from here: over the
@@ -521,17 +533,10 @@ private:
         }
 
         EngramTiming timing;   // the chunk's Engram staging: SSD wait, CPU dequant, and the GPU's wait at its layer
-        // The Engram layers this run reaches, in layer order (the meta need not list them so), and the next one staged.
-        std::vector<size_t> eng_order;
-        for (size_t k = 0; k < en.layers.size(); ++k)
-            if (en.layers[k] >= 0 && en.layers[k] < n_run) eng_order.push_back(k);
-        std::sort(eng_order.begin(), eng_order.end(), [&](size_t a, size_t b) { return en.layers[a] < en.layers[b]; });
+        // The Engram layers this run reaches, in layer order (the meta need not list them so), and their staging state.
+        const std::vector<size_t> eng_order = embd ? std::vector<size_t>{} : prefillp::engram_order(en.layers, n_run);
         std::vector<uint8_t> staged(en.layers.size(), 0);
-        const auto next_unstaged = [&]() {
-            for (size_t i : eng_order)
-                if (!staged[i]) return i;
-            return en.layers.size();
-        };
+        std::vector<uint8_t> consumed(en.layers.size(), 0);
         const auto stage_one = [&](size_t k) -> bool {
             if (!stage_engram(k, m_.card_of(en.layers[k]), T, en, n_cols, cur, timing)) return false;
             staged[k] = 1;
@@ -565,14 +570,6 @@ private:
             Card& cd = cd_[(size_t) card];
             cudaStream_t st = st_[(size_t) card];
             if (nc_ > 1 && il == xcut_ && !hand_off(T, pre_prev)) return false;   // the layers from here run on card 1
-            // A later Engram layer's rows are dequantized and copied as soon as their reads have landed, under the
-            // layers before it: the CPU never waits on the SSD to start them, and the layer only waits for the rest.
-            if (!embd) {
-                const size_t nk = next_unstaged();
-                if (nk < en.layers.size() && en.layers[nk] != il && m_.engram_reader().ready(cur.tickets[nk]) &&
-                    !stage_one(nk))
-                    return false;
-            }
             for (size_t k = 0; k < en.layers.size(); ++k) {
                 if (en.layers[k] != il || embd) continue;   // picture rows get no Engram contribution
                 if (!staged[k] && !stage_one(k)) return false;   // the reads had not landed yet: wait here
@@ -593,6 +590,18 @@ private:
                 ea.n_embd = (int) n;
                 engram_apply(cd.kv_dev, (const float*) gw->ptr, nullptr, T, ea, cd.x, st);
                 DS_CUDA(cudaEventRecord(cd.stage_free, st));   // rows_all is free once this layer's use runs
+                consumed[k] = 1;
+            }
+            // A later Engram layer's rows are dequantized and copied as soon as their reads have landed, under the
+            // layers before it, once every earlier Engram layer on the same card has been consumed and recorded
+            // stage_free: each card owns one rows_all / stage_raw / stage_ready slot.
+            if (!embd) {
+                const std::vector<size_t> ready_k = prefillp::engram_ahead_ready(
+                    eng_order, en.layers, nc_, il, staged, consumed,
+                    [&](int l) { return m_.card_of(l); },
+                    [&](size_t k) { return m_.engram_reader().ready(cur.tickets[k]); });
+                for (size_t nk : ready_k)
+                    if (!stage_one(nk)) return false;
             }
 
             // past layer yl only the rows from the cut on; at it every row reaches the attention sublayer's input
@@ -725,6 +734,7 @@ private:
     cudaStream_t st_[2] = {nullptr, nullptr};
     int dev_[2] = {0, 0};
     Card cd_[2];
+    int stage_host_card_[2] = {-1, -1};   // card whose stage_st last queued a copy from host_->engram_rows slot [0..1]
     std::vector<cudaEvent_t> ev_;
     cudaEvent_t ev_link_ = nullptr;   // card 0's part, queued to the hand-off (recorded on card 0)
     cudaEvent_t ev_in_ = nullptr;     // card 1's part: its span's start (recorded and timed on card 1)

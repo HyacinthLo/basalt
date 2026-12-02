@@ -4,6 +4,8 @@
 
 #include "models/deepseek41/context_policy.hpp"
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -112,6 +114,37 @@ inline Fit plan_chunk(const Dims& d, uint64_t free_bytes, uint64_t margin, int t
 inline int64_t keep_positions(int64_t backed, const std::vector<int>& ratios, CacheFormat f) {
     if (backed <= kKeepPositions) return backed;
     return ctxp::cache_bytes(backed, ratios, f) - ctxp::cache_bytes(kKeepPositions, ratios, f) >= kTrimBytes ? kKeepPositions : backed;
+}
+
+/// Indices into `layers` of the Engram layers a run of `n_run` layers reaches, in ascending layer order.
+inline std::vector<size_t> engram_order(const std::vector<int>& layers, int n_run) {
+    std::vector<size_t> order;
+    for (size_t k = 0; k < layers.size(); ++k)
+        if (layers[k] >= 0 && layers[k] < n_run) order.push_back(k);
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return layers[a] < layers[b]; });
+    return order;
+}
+
+/// Each card owns a single Engram staging slot (`rows_all` / `stage_raw` / `stage_ready`): only that card's earliest
+/// unconsumed Engram layer may occupy it. Once that layer is staged, later Engram layers on the same card must wait
+/// until it is consumed and records `stage_free`; if it is not ready yet, later layers on that card must not skip past
+/// it either. Returns the Engram indices (at most one per card) eligible to stage ahead right after layer `il`'s
+/// Engram step.
+template <class CardOf, class Ready>
+inline std::vector<size_t> engram_ahead_ready(const std::vector<size_t>& eng_order, const std::vector<int>& layers,
+                                              int n_cards, int il, const std::vector<uint8_t>& staged,
+                                              const std::vector<uint8_t>& consumed, CardOf&& card_of, Ready&& ready) {
+    std::vector<size_t> out;
+    if (n_cards <= 0 || eng_order.empty()) return out;
+    std::vector<uint8_t> seen((size_t) n_cards, 0);
+    for (size_t k : eng_order) {
+        if (consumed[k]) continue;
+        const int c = card_of(layers[k]);
+        if (c < 0 || c >= n_cards || seen[(size_t) c]) continue;
+        seen[(size_t) c] = 1;
+        if (!staged[k] && layers[k] > il && ready(k)) out.push_back(k);
+    }
+    return out;
 }
 
 }  // namespace basalt::models::deepseek41::prefillp
