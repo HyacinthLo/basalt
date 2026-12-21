@@ -1,6 +1,7 @@
 // Per-card workspace and queued progress records for the DeepSeek prompt loop.
 #pragma once
 
+#include "basalt/ngram/ple_reader.hpp"
 #include "models/deepseek41/prefill_ffn.hpp"
 
 #include <cuda_runtime.h>
@@ -29,6 +30,20 @@ struct Card {
     cudaEvent_t stage_ready = nullptr;        // the staged layer's last copy is done
     cudaEvent_t stage_free = nullptr;         // the last user of rows_all is done with it
     std::vector<cudaEvent_t> wait_ev;         // [2 per Engram layer] the layer's stream around its wait
+
+    void release_gpu() {
+        if (stage_st) cudaStreamSynchronize(stage_st);   // a copy still landing reads rows_all
+        for (void* p : allocs) cudaFree(p);
+        for (cudaEvent_t e : wait_ev)
+            if (e) cudaEventDestroy(e);
+        for (cudaEvent_t e : stage_host)
+            if (e) cudaEventDestroy(e);
+        if (stage_free) cudaEventDestroy(stage_free);
+        if (stage_ready) cudaEventDestroy(stage_ready);
+        if (stage_raw) cudaFree(stage_raw);
+        if (stage_st) cudaStreamDestroy(stage_st);
+        ffn.reset();
+    }
 };
 
 struct Tick {
@@ -39,5 +54,41 @@ inline void CUDART_CB tick(void* p) {
     const Tick* t = (const Tick*) p;
     if (t->fn && *t->fn) (*t->fn)(t->tokens);
 }
+
+// The Engram rows of a chunk, requested ahead of it into one of the host's two read sets (`set`). A ticket left open
+// holds the reader's pointer into it.
+struct EngramReads {
+    int64_t pos0 = -1;
+    int T = 0;
+    uint64_t hash = 0;
+    int set = -1;
+    std::vector<ngram::PleReader::Ticket> tickets;
+    std::vector<uint8_t> open;
+};
+
+inline uint64_t engram_window_hash(int n_gram, const int32_t* tokens, int T, int64_t pos0,
+                                   const std::vector<int32_t>& hist) {
+    uint64_t h = 14695981039346656037ull;
+    auto mix = [&](uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ull;
+    };
+    mix((uint64_t) pos0);
+    mix((uint64_t) T);
+    const int np = n_gram - 1;
+    for (int j = 0; j < np; ++j) {
+        const int64_t q = pos0 - np + j;
+        const int32_t p = (q >= 0 && q < (int64_t) hist.size()) ? hist[(size_t) q] : 0;
+        mix((uint32_t) p);
+    }
+    for (int t = 0; t < T; ++t) mix((uint32_t) tokens[t]);
+    return h;
+}
+
+/// Where a chunk's Engram staging went: the SSD wait, the CPU dequant, the CPU's copy and slot waits, and the GPU's
+/// wait at the layer that reads the rows.
+struct EngramTiming {
+    double io = 0, dequant = 0, host = 0, wait = 0;
+};
 
 }  // namespace basalt::models::deepseek41::prefill_detail

@@ -247,13 +247,30 @@ bool KernelOps::open_batch(int max_tokens, std::string& err) {
     c.freq[0] = freq_[0];
     c.freq[1] = freq_[1];
     c.rope = rope_;
-    batch_ = make_attn_batch(m_, c, max_tokens, ctx_, err);
-    return batch_ != nullptr;
+    auto& shared = m_.shared_attn_batch(card_);
+    int& shared_cap = m_.shared_attn_batch_cap(card_);
+    if (shared && shared_cap >= max_tokens) {
+        shared->rebind(c);
+        batch_ = shared;
+        return true;
+    }
+    shared.reset();
+    shared_cap = 0;
+    std::shared_ptr<AttnBatch> fresh = make_attn_batch(m_, c, max_tokens, ctx_, err);
+    if (!fresh) return false;
+    shared = fresh;
+    shared_cap = max_tokens;
+    batch_ = std::move(fresh);
+    return true;
 }
 
 void KernelOps::close_batch() {
     core::OnDevice here(dev_);
     batch_.reset();
+    if (!m_.shared_prefill()) {
+        m_.shared_attn_batch(card_).reset();
+        m_.shared_attn_batch_cap(card_) = 0;
+    }
 }
 
 bool KernelOps::batch_open(std::string& err) const {

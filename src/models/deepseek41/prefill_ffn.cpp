@@ -57,7 +57,7 @@ bool PrefillFfnImpl::init(std::string& err) {
     }
     // the host buffers were allocated with the tier, before it took the free RAM
     tier_tried_ = true;
-    tier_ = ops_.expert_tier(err);
+    tier_ = ops_->expert_tier(err);
     if (!tier_) {
         if (err.empty()) err = "deepseek41: the prompt path needs the expert tier";
         return false;
@@ -260,7 +260,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     if (!tier_ && !tier_tried_) {
         tier_tried_ = true;
         std::string terr;
-        tier_ = ops_.expert_tier(terr);
+        tier_ = ops_->expert_tier(terr);
         if (!tier_ && !terr.empty()) basalt::log::warn("basalt deepseek41", "prefill reads experts from the file (%s)", terr.c_str());
     }
     if (layer_is_exl3(el)) {

@@ -152,6 +152,12 @@ public:
         return true;
     }
 
+    void rebind(const AttnCaches& caches) override {
+        c_ = caches;
+        chunk_pos0_ = -1;
+        chunk_n_ = 0;
+    }
+
 private:
     // positions, window bounds and visible compressed rows of the whole chunk
     void upload_positions(int64_t pos0, int T, cudaStream_t st) {

@@ -17,7 +17,10 @@ Session::~Session() {
         for (ngram::PleReader::Ticket& t : reads) finish_read(t);
     vis_.reset();
     if (m_.short_prompt_holder() == this) m_.short_prompt_holder() = nullptr;
-    prefill_.reset();
+    if (prefill_) {
+        prefill_->detach();
+        prefill_.reset();
+    }
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
         op_[(size_t) c].reset();

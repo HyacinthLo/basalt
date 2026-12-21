@@ -262,6 +262,7 @@ private:
     void open_prompt_path(int n_tokens);
     void settle_tier();
     void forget_tier_use();
+    void detach_short_prompt();
     void release_short_prompt();
     void close_prompt_path(bool reset_prompt = true);
     void tap_features();
@@ -415,7 +416,7 @@ private:
     float* h_handoff_ = nullptr;      // the pinned staging of a hand-off with no link: the rows, and the FFN's pre-mix
     float* h_coef_ = nullptr;
     float* h_feat_ = nullptr;         // the feature rows a stage waits for, per slot and row
-    std::unique_ptr<Prefill> prefill_;
+    std::shared_ptr<Prefill> prefill_;
     bool short_prompt_ = false;   // prefill_ is a short read's and stays between reads
     bool in_prompt_ = false;      // a multi-chunk prompt is in flight (more chunks follow)
     int reopen_plan_ = 0;         // a read closed between its chunks for the windows: the tokens its path was planned for
