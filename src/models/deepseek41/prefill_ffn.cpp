@@ -40,9 +40,48 @@ PrefillFfnImpl::~PrefillFfnImpl() {
     for (void* p : pinned_) cudaFreeHost(p);
 }
 
+bool PrefillFfnImpl::iq_layer(const ExpertLayer& el) const {
+    return has_iq_ && !layer_is_exl3(el) && !el.has_per_expert() &&
+           basalt::prefill::iq::supported(el.gu_type, el.d_type, g_.n_embd, g_.n_ff_exp);
+}
+
+bool PrefillFfnImpl::all_vram_iq(int il, int T) const {
+    if (!tier_ || has_share() || il < tier_lo_) return false;
+    const ExpertLayer& el = m_.pack().experts[(size_t) il];
+    if (!iq_layer(el)) return false;
+    if (basalt::prefill::iq::act_bytes((int64_t) T * g_.n_used, g_.n_ff_exp) > gu_bytes_) return false;
+    const int tl = il - tier_lo_;
+    for (int e = 0; e < g_.n_expert; ++e)
+        if (!tier_->locate(tl, e).dev) return false;
+    return true;
+}
+
+bool PrefillFfnImpl::chunk_all_vram_iq(int T) const {
+    if (!has_iq_ || !tier_ || has_share() || run_layers_ <= 0) return false;
+    for (int l = 0; l < run_layers_; ++l)
+        if (!all_vram_iq(tier_lo_ + l, T)) return false;
+    return true;
+}
+
+basalt::prefill::iq::Geom PrefillFfnImpl::iq_geom(int il, const ExpertLayer& el,
+                                                  const kernels::NativeExpertLayout& L) const {
+    basalt::prefill::iq::Geom g;
+    g.gu_type = el.gu_type;
+    g.d_type = el.d_type;
+    g.n_embd = g_.n_embd;
+    g.n_ff = g_.n_ff_exp;
+    g.gu_row = L.gu_row;
+    g.d_row = L.d_row;
+    g.up_off = L.up_off;
+    g.down_off = L.down_off;
+    g.clamp = g_.clamp_exp[(size_t) il];
+    return g;
+}
+
 bool PrefillFfnImpl::init(std::string& err) {
     core::OnDevice here(device_);
     namespace mmq = basalt::prefill::mmq;
+    namespace iq = basalt::prefill::iq;
     all_stq_ = !m_.pack().experts.empty();
     for (const ExpertLayer& e : m_.pack().experts) {
         if (layer_is_exl3(e)) {
@@ -50,6 +89,7 @@ bool PrefillFfnImpl::init(std::string& err) {
             continue;
         }
         all_stq_ = false;
+        if (!e.has_per_expert() && iq::supported(e.gu_type, e.d_type, g_.n_embd, g_.n_ff_exp)) has_iq_ = true;
         if (!mmq::fits(e.gu_type, 2 * g_.n_ff_exp) || !mmq::fits(e.d_type, g_.n_embd)) {
             err = "deepseek41: the prompt MMQ path does not cover an expert format of this pack";
             return false;
@@ -74,14 +114,22 @@ bool PrefillFfnImpl::init(std::string& err) {
                                               has_stq_ ? (size_t) kStqChunkRows * n * 2 : 0);
     const size_t xq2_bytes = std::max<size_t>(mmq::q8_bytes((int64_t) R, g_.n_ff_exp),
                                               has_stq_ ? (size_t) kStqChunkRows * ff * 2 : 0);
+    const size_t xq_tok_bytes = std::max<size_t>(mmq::q8_bytes((int64_t) cap_, g_.n_embd),
+                                                 has_iq_ ? iq::act_bytes((int64_t) cap_, g_.n_embd) : 0);
     bool ok = dev(xq1_, xq1_bytes) && dev(xq2_, xq2_bytes) &&
               (all_stq_ ? dev(x_f16_, (size_t) cap_ * n * sizeof(uint16_t))
-                        : (dev(xq_tok_, mmq::q8_bytes((int64_t) cap_, g_.n_embd)) &&
+                        : (dev(xq_tok_, xq_tok_bytes) &&
                            (!has_stq_ || dev(x_f16_, (size_t) cap_ * n * sizeof(uint16_t)))));
     const size_t gu_bytes = R * 2 * ff * 4;
+    gu_bytes_ = gu_bytes;
     ok = ok && dev(gu_, gu_bytes);
     ok = ok && dev(ident_, E * 4) && dev(rows_, E * n * 4) && dev(map_, E * 4) && dev(sbnd_, 8 * 4) &&
          dev(bnd_all_, bnd_cap * 4);
+    if (has_iq_) {
+        const size_t bl_bytes = (size_t) g_.n_expert * sizeof(unsigned long long);
+        ok = ok && dev(iq_scr_, iq::group_bytes((int64_t) E, g_.n_expert)) && dev(iq_src_, E * 4) &&
+             dev(iq_blobs_d_, bl_bytes) && pin(iq_blobs_h_[0], bl_bytes) && pin(iq_blobs_h_[1], bl_bytes);
+    }
     if (has_stq_) {
         stq_v8_plan_words_ = (12 * (size_t) g_.n_expert + 16) & ~size_t(1);   // 8-byte aligned per buf
         // Largest batched row count whose exl3_expert_grouped_v8 scratch fits in `gu_` (zero extra VRAM).
@@ -116,7 +164,7 @@ bool PrefillFfnImpl::init(std::string& err) {
     for (int i = 0; i < 2; ++i) {
         Stage& b = stage_[i];
         b.host = host.stage[i];
-        ok = ok && dev(b.blobs, slot_ * stage_cap) && dev(b.tok, R * 4) &&
+        ok = ok && dev(b.blobs, slot_ * stage_cap + (has_iq_ ? 16 : 0)) && dev(b.tok, R * 4) &&
              dev(b.w_gu, kStageExperts * sizeof(void*)) && dev(b.w_dn, kStageExperts * sizeof(void*)) &&
              pin(b.h_w_gu, kStageExperts * sizeof(void*)) && pin(b.h_w_dn, kStageExperts * sizeof(void*)) &&
              cudaEventCreateWithFlags(&b.copied, cudaEventDisableTiming) == cudaSuccess &&
@@ -218,6 +266,27 @@ void PrefillFfnImpl::chunk_layers(const std::vector<int>& tokens) {
 void PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* stream, const float* x) {
     core::OnDevice here(device_);
     cudaStream_t st = (cudaStream_t) stream;
+    if (il == tier_lo_) {
+        stop_prefetch();
+        ahead_ = false;
+        ahead_primed_ = true;
+        if (!has_stq_ && tier_ && (int64_t) T * g_.n_used >= prefillp::kAheadPairs && !chunk_all_vram_iq(T)) {
+            ahead_ = start_ahead();
+            if (ahead_) {
+                const int G = (g_.n_expert + kStageExperts - 1) / kStageExperts;
+                const int64_t target = std::min<int64_t>(prefillp::kAheadSlots, (int64_t) run_layers_ * G);
+                std::string ignored;
+                while (issued_ < target) {
+                    if (!issue_next(ignored)) break;
+                }
+            }
+        }
+    }
+    if (!ahead_ && all_vram_iq(il, T)) {
+        ids_staged_layer_ = -1;
+        ids_x_f16_ready_ = false;
+        return;
+    }
     if (ids_staged_layer_ >= 0) cudaEventSynchronize(ids_ev_out_);
     ids_x_f16_ready_ = false;
     cudaEventRecord(ids_ev_in_, st);
@@ -232,22 +301,6 @@ void PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* str
     }
     ids_staged_layer_ = il;
     ids_staged_tokens_ = T;
-    if (il == tier_lo_) {
-        stop_prefetch();
-        ahead_ = false;
-        ahead_primed_ = true;
-        if (!has_stq_ && tier_ && (int64_t) T * g_.n_used >= prefillp::kAheadPairs) {
-            ahead_ = start_ahead();
-            if (ahead_) {
-                const int G = (g_.n_expert + kStageExperts - 1) / kStageExperts;
-                const int64_t target = std::min<int64_t>(prefillp::kAheadSlots, (int64_t) run_layers_ * G);
-                std::string ignored;
-                while (issued_ < target) {
-                    if (!issue_next(ignored)) break;
-                }
-            }
-        }
-    }
 }
 
 bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, const float* w, float* out, void* stream,
@@ -275,10 +328,29 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     if (il == tier_lo_ && !ahead_primed_) {   // this card's first layer of the chunk: the read-ahead starts over
         stop_prefetch();
         ahead_ = false;
-        if (tier_ && (int64_t) T * K >= prefillp::kAheadPairs) ahead_ = start_ahead();
+        if (tier_ && (int64_t) T * K >= prefillp::kAheadPairs && !chunk_all_vram_iq(T)) ahead_ = start_ahead();
     }
     ahead_primed_ = false;
     if (ahead_) return routed_ahead(il, T, x, ids, w, out, st, err);
+    namespace iq = basalt::prefill::iq;
+    const bool use_iq = iq_layer(el);
+    if (use_iq && all_vram_iq(il, T)) {
+        const int tl = il - tier_lo_;
+        const int buf = il & 1;
+        cudaEventSynchronize(h_done_[buf]);
+        for (int e = 0; e < g_.n_expert; ++e)
+            iq_blobs_h_[buf][(size_t) e] = (unsigned long long) (uintptr_t) tier_->locate(tl, e).dev;
+        ids_staged_layer_ = -1;
+        cudaMemcpyAsync(iq_blobs_d_, iq_blobs_h_[buf], (size_t) g_.n_expert * sizeof(unsigned long long),
+                        cudaMemcpyHostToDevice, st);
+        cudaEventRecord(h_done_[buf], st);
+        iq::quantize_act(x, T, g_.n_embd, xq_tok_, st);
+        iq::group(ids, (int64_t) T * K, K, g_.n_expert, iq_blobs_d_, iq_scr_, map_, iq_src_, nullptr, st);
+        iq::experts_v2(iq_geom(il, el, L), g_.n_expert, (int64_t) T * K, iq_blobs_d_, iq_scr_, xq_tok_, iq_src_, gu_,
+                       rows_, nullptr, st);
+        weighted_sum_tokens(rows_, map_, w, T, K, g_.n_embd, out, st);
+        return true;
+    }
     bool has_pre_ev = false;
     if (ids_staged_layer_ == il && ids_staged_tokens_ == T) {
         cudaEventSynchronize(ids_ev_out_);
@@ -306,9 +378,12 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     if (tier_ && !plan_share(il, T, x, w, by, used, share, map_h, stream, err, has_pre_ev ? (void*) ids_ev_in_ : nullptr))
         return false;
 
-    const bool zero_copy = mmq::read_past_bytes(el.gu_type, g_.n_embd) == 0 &&
-                           mmq::read_past_bytes(el.d_type, g_.n_ff_exp) == 0;
-    if (!used.empty()) mmq::quantize(x, nullptr, xq_tok_, el.gu_type, g_.n_embd, g_.n_embd, T, st);
+    const bool zero_copy = use_iq || (mmq::read_past_bytes(el.gu_type, g_.n_embd) == 0 &&
+                                      mmq::read_past_bytes(el.d_type, g_.n_ff_exp) == 0);
+    if (!used.empty()) {
+        if (use_iq) iq::quantize_act(x, T, g_.n_embd, xq_tok_, st);
+        else mmq::quantize(x, nullptr, xq_tok_, el.gu_type, g_.n_embd, g_.n_embd, T, st);
+    }
 
     // the main card's rows first, in launch order; the second card's and the CPU's blocks after them
     int64_t pos = 0;
@@ -394,41 +469,48 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         cudaMemcpyAsync(bnd_d, bnd_h, (size_t) (nb + 1) * 4, cudaMemcpyHostToDevice, st);
         bnd_off += (size_t) (nb + 1);
         cudaStreamWaitEvent(st, B.copied, 0);
-        mmq::gather_q8(xq_tok_, T, B.tok, xq1_, rows, g_.n_embd, st);
-        mmq::Product p;
-        p.w = zero_copy ? nullptr : B.blobs;
-        p.w_ptrs = zero_copy ? B.w_gu : nullptr;
-        p.type = el.gu_type;
-        p.w_rows = 2 * (int64_t) g_.n_ff_exp;
-        p.w_cols = g_.n_embd;
-        p.expert_bytes = staged_stride(el);
-        p.n = nb;
-        p.xq = xq1_;
-        p.bounds = bnd_d;
-        p.ids = ident_;
-        p.total_rows = rows;
-        p.max_rows = max_rows;
-        p.dst = gu_;
-        p.ld_dst = p.w_rows;
-        ctx_.run(p, st);
-        const mmq::ClampedTails tails = clamped_tails_of(el, zero_copy ? B.w_gu : nullptr, B.blobs, bnd_d, nb);
-        mmq::swiglu_clamped_quantize(gu_, nullptr, xq2_, el.d_type, rows, g_.n_ff_exp, g_.clamp_exp[(size_t) il], st, &tails);
-        mmq::Product d;
-        d.w = zero_copy ? nullptr : (B.blobs + L.down_off);
-        d.w_ptrs = zero_copy ? B.w_dn : nullptr;
-        d.type = el.d_type;
-        d.w_rows = g_.n_embd;
-        d.w_cols = g_.n_ff_exp;
-        d.expert_bytes = staged_stride(el);
-        d.n = nb;
-        d.xq = xq2_;
-        d.bounds = bnd_d;
-        d.ids = ident_ + pos;
-        d.total_rows = rows;
-        d.max_rows = max_rows;
-        d.dst = rows_;
-        d.ld_dst = g_.n_embd;
-        ctx_.run(d, st);
+        if (use_iq) {
+            static_assert(sizeof(const void*) == sizeof(unsigned long long));
+            iq::group_from_bounds(bnd_d, nb, iq_scr_, st);
+            iq::experts_v2(iq_geom(il, el, L), nb, rows, reinterpret_cast<const unsigned long long*>(B.w_gu), iq_scr_,
+                           xq_tok_, B.tok, gu_, rows_ + (size_t) pos * g_.n_embd, nullptr, st);
+        } else {
+            mmq::gather_q8(xq_tok_, T, B.tok, xq1_, rows, g_.n_embd, st);
+            mmq::Product p;
+            p.w = zero_copy ? nullptr : B.blobs;
+            p.w_ptrs = zero_copy ? B.w_gu : nullptr;
+            p.type = el.gu_type;
+            p.w_rows = 2 * (int64_t) g_.n_ff_exp;
+            p.w_cols = g_.n_embd;
+            p.expert_bytes = staged_stride(el);
+            p.n = nb;
+            p.xq = xq1_;
+            p.bounds = bnd_d;
+            p.ids = ident_;
+            p.total_rows = rows;
+            p.max_rows = max_rows;
+            p.dst = gu_;
+            p.ld_dst = p.w_rows;
+            ctx_.run(p, st);
+            const mmq::ClampedTails tails = clamped_tails_of(el, zero_copy ? B.w_gu : nullptr, B.blobs, bnd_d, nb);
+            mmq::swiglu_clamped_quantize(gu_, nullptr, xq2_, el.d_type, rows, g_.n_ff_exp, g_.clamp_exp[(size_t) il], st, &tails);
+            mmq::Product d;
+            d.w = zero_copy ? nullptr : (B.blobs + L.down_off);
+            d.w_ptrs = zero_copy ? B.w_dn : nullptr;
+            d.type = el.d_type;
+            d.w_rows = g_.n_embd;
+            d.w_cols = g_.n_ff_exp;
+            d.expert_bytes = staged_stride(el);
+            d.n = nb;
+            d.xq = xq2_;
+            d.bounds = bnd_d;
+            d.ids = ident_ + pos;
+            d.total_rows = rows;
+            d.max_rows = max_rows;
+            d.dst = rows_;
+            d.ld_dst = g_.n_embd;
+            ctx_.run(d, st);
+        }
         cudaEventRecord(B.done, st);
         b0 += (size_t) nb;
         pos += rows;
