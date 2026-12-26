@@ -339,10 +339,12 @@ int sessions(Context& context) {
                              (int) ss.kv_disk->bypasses_cache(),
                              (double) ss.kv_disk->host_bytes() / 1048576.0);
                 basalt::log::info("basalt generate", "kv_disk: planned pinned %.2f MiB / pageable %.2f MiB / VRAM %.2f MiB; "
-                                  "actual pinned %.2f MiB / pageable %.2f MiB / VRAM %.2f MiB (per-slot rings %.2f MiB pinned)",
+                                  "actual pinned %.2f MiB / pageable %.2f MiB%s / VRAM %.2f MiB (per-slot rings %.2f MiB pinned)",
                              (double) plan.pinned / 1048576.0, (double) plan.pageable / 1048576.0,
                              (double) plan.vram / 1048576.0, (double) actual.pinned / 1048576.0,
-                             (double) actual.pageable / 1048576.0, (double) actual.vram / 1048576.0,
+                             (double) actual.pageable / 1048576.0,
+                             ss.kv_disk->n_slots() > 1 ? " (slot 0)" : "",
+                             (double) actual.vram / 1048576.0,
                              (double) basalt::core::session_host_bytes(g, o.max_context, 0, hi0) / 1048576.0);
             } else if (basalt::core::qsa_kv_shared_slots() > 1) {
                 basalt::log::info("basalt generate", "KV streaming (shared pool): %lld cells per QSA layer in VRAM "
@@ -667,6 +669,7 @@ int sessions(Context& context) {
                     // what the slot backs now: its state, unless that is a range its first request maps, and its cells
                     const SlotSession& u = bslot_ss[k][(size_t) b];
                     const uint64_t sb = u.get_deleter().arena != nullptr ? 0
+                        : (k == 0 && b == 0 && slot0_shared) ? solo_kv_bytes
                         : basalt::core::slot_state_bytes(g, slot_cap[(size_t) b], k == 0 ? 0 : stages[k - 1]->lb,
                                                          k == 0 ? (multi_gpu ? split_at[0] : -1) : stages[k - 1]->le);
                     basalt::core::LoadProgress::kv(
@@ -682,10 +685,13 @@ int sessions(Context& context) {
                     kept += basalt::core::slot_state_bytes(g, slot_cap[(size_t) b], 0, multi_gpu ? split_at[0] : -1);
             slot_kv_cuda0 = kept;
             const uint64_t per_slot = basalt::core::slot_state_bytes(g, slot_cap[0], 0, multi_gpu ? split_at[0] : -1);
-            basalt::log::info("basalt generate", "%d slots: %.2f GiB of KV cache and state per slot (%lld tokens), "
+            const uint64_t total_slots = slot0_shared
+                ? (solo_kv_bytes + per_slot * (uint64_t) (o.batch - 1))
+                : (per_slot * (uint64_t) o.batch);
+            basalt::log::info("basalt generate", "%d slots: %.2f GiB of KV cache and state per extra slot (%lld tokens), "
                                  "%.2f GiB in all; the slots beyond the solo one take %.2f GiB of VRAM on CUDA0 that "
                                  "the expert cache would otherwise hold", o.batch, (double) per_slot / 1073741824.0,
-                         (long long) slot_cap[0], (double) (per_slot * (uint64_t) o.batch) / 1073741824.0,
+                         (long long) slot_cap[0], (double) total_slots / 1073741824.0,
                          (double) kept / 1073741824.0);
         }
     }

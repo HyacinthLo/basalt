@@ -139,7 +139,8 @@ bool KvDiskBacking::init(const std::string& dir, int n_layers, int64_t max_block
     const char sep = (dir.back() == '/' || dir.back() == '\\') ? '\0' : '/';
     file_path_ = sep ? (dir + sep + name_buf) : (dir + name_buf);
 
-    if (!file_.create_rw_exclusive(file_path_, err, kDirectWorkers)) {
+    const int direct_workers = std::min(std::max(kDirectWorkers, n_slots * 4), 32);
+    if (!file_.create_rw_exclusive(file_path_, err, direct_workers)) {
         // exclusive create: a false here means we did not create the file (it already existed, or the create
         // failed), so there is nothing of ours to remove.
         file_path_.clear();
