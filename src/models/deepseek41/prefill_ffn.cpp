@@ -48,7 +48,7 @@ PrefillFfnImpl::~PrefillFfnImpl() {
 }
 
 bool PrefillFfnImpl::iq_layer(const ExpertLayer& el) const {
-    return has_iq_ && !layer_is_exl3(el) && !el.has_per_expert() &&
+    return has_iq_ && prefillp::iq_prefill_allowed(m_.cards(), layer_is_exl3(el), el.has_per_expert()) &&
            basalt::prefill::iq::supported(el.gu_type, el.d_type, g_.n_embd, g_.n_ff_exp, g_.n_expert);
 }
 
@@ -105,7 +105,8 @@ bool PrefillFfnImpl::init(std::string& err) {
             continue;
         }
         all_stq_ = false;
-        if (!e.has_per_expert() && iq::supported(e.gu_type, e.d_type, g_.n_embd, g_.n_ff_exp, g_.n_expert))
+        if (prefillp::iq_prefill_allowed(m_.cards(), false, e.has_per_expert()) &&
+            iq::supported(e.gu_type, e.d_type, g_.n_embd, g_.n_ff_exp, g_.n_expert))
             has_iq_ = true;
         if (!mmq::fits(e.gu_type, 2 * g_.n_ff_exp) || !mmq::fits(e.d_type, g_.n_embd)) {
             err = "deepseek41: the prompt MMQ path does not cover an expert format of this pack";
@@ -215,11 +216,11 @@ bool PrefillFfnImpl::init(std::string& err) {
         if (layer_is_exl3(e)) continue;
         add(routed, e.gu_type, 2 * (int64_t) g_.n_ff_exp);
         add(routed, e.d_type, g_.n_embd);
-        if (!iq_layer(e) || m_.cards() > 1) {
+        if (!iq_layer(e)) {
             add(all, e.gu_type, 2 * (int64_t) g_.n_ff_exp);
             add(all, e.d_type, g_.n_embd);
         }
-        if (direct_weights(e, g_) && (!iq_layer(e) || m_.cards() > 1 || tier_->peer_share())) {
+        if (direct_weights(e, g_) && (!iq_layer(e) || tier_->peer_share())) {
             add(pointers, e.gu_type, 2 * (int64_t) g_.n_ff_exp);
             add(pointers, e.d_type, g_.n_embd);
         }
@@ -479,8 +480,6 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
             weighted_sum_tokens(rows_, map_, w + (size_t) t0 * K, nt, K, g_.n_embd, out + (size_t) t0 * n_embd, st);
         }
         if (!stage_ok(cudaEventRecord(h_done_[buf], st), err)) return false;
-        if (m_.cards() > 1 && (run_layers_ <= 0 || il == tier_lo_ + run_layers_ - 1) && !wait_cpu_rows(err))
-            return false;
         return stage_next(il, err);
     }
     // All remaining paths consume the same host IDs and reuse a map from two layers ago.
