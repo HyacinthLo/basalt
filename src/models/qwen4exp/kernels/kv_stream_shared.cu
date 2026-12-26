@@ -244,16 +244,26 @@ __global__ void __launch_bounds__(RT) resolve_shared_solo_kernel(KvSharedMap m, 
                         1, cap, page_size, (int) blockIdx.x, (int) gridDim.x, (int) (gridDim.x * gridDim.y));
 }
 
+__device__ __forceinline__ void copy_shared_run(const uint8_t* src_base, uint8_t* dst_base, int len, long long b,
+                                                long long dsl) {
+    if (len <= 0) return;
+    const uint4* src = reinterpret_cast<const uint4*>(src_base + b * len);
+    uint4* dst = reinterpret_cast<uint4*>(dst_base + dsl * len);
+    const int n16 = len >> 4;
+    for (int i = (int) threadIdx.x; i < n16; i += (int) blockDim.x) dst[i] = src[i];
+}
+
 __global__ void __launch_bounds__(128) copy_shared_solo_kernel(KvSharedMap m, SharedRuns r) {
     pdl_launch_dependents();
     pdl_wait();
     const int need = m.ctl[2];
     for (int k = (int) blockIdx.x; k < need; k += (int) gridDim.x) {
         const long long b = m.miss_block[k], sl = m.miss_slot[k];
-        for (int a = 0; a < r.n; ++a) {
-            const uint4* src = reinterpret_cast<const uint4*>(r.src[a] + b * r.len[a]);
-            uint4* dst = reinterpret_cast<uint4*>(r.dst[a] + sl * r.len[a]);
-            for (int i = (int) threadIdx.x; i < r.len[a] / 16; i += (int) blockDim.x) dst[i] = src[i];
+        copy_shared_run(r.src[0], r.dst[0], r.len[0], b, sl);
+        copy_shared_run(r.src[1], r.dst[1], r.len[1], b, sl);
+        if (r.n > 2) {
+            copy_shared_run(r.src[2], r.dst[2], r.len[2], b, sl);
+            copy_shared_run(r.src[3], r.dst[3], r.len[3], b, sl);
         }
     }
 }
@@ -280,10 +290,11 @@ __global__ void __launch_bounds__(128) copy_shared_seg_kernel(KvSharedMap m, Qsa
         const int32_t owner = m.miss_owner[k];
         const long long b = m.miss_block[k], dsl = m.miss_slot[k];
         const SharedRuns r = runs_from_slot(t.slots[owner], s);
-        for (int a = 0; a < r.n; ++a) {
-            const uint4* src = reinterpret_cast<const uint4*>(r.src[a] + b * r.len[a]);
-            uint4* dst = reinterpret_cast<uint4*>(r.dst[a] + dsl * r.len[a]);
-            for (int i = (int) threadIdx.x; i < r.len[a] / 16; i += (int) blockDim.x) dst[i] = src[i];
+        copy_shared_run(r.src[0], r.dst[0], r.len[0], b, dsl);
+        copy_shared_run(r.src[1], r.dst[1], r.len[1], b, dsl);
+        if (r.n > 2) {
+            copy_shared_run(r.src[2], r.dst[2], r.len[2], b, dsl);
+            copy_shared_run(r.src[3], r.dst[3], r.len[3], b, dsl);
         }
     }
 }
