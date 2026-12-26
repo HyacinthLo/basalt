@@ -275,7 +275,8 @@ void test_disk_shared(int fmt, const char* label) {
     constexpr int64_t kPhysSlots = 1024;
     constexpr int64_t kCap = 2048;
 
-    const std::string dir = basalt::platform::temp_dir() + "/basalt_kv_shared_disk_" + label;
+    const std::string dir =
+        (std::filesystem::temp_directory_path() / ("basalt_kv_shared_disk_" + std::string(label))).string();
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
 

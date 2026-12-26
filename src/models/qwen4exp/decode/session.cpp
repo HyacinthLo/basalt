@@ -251,6 +251,7 @@ bool slot_state_remap(SessionState& s, std::string& err) {
     // the state's ranges were backed again, zeroed (mode 0 page tables are the shared identity, outside them;
     // mode 1 resets its residency map so a lazy slot starts empty without disturbing peer slots in a shared pool).
     bool reset = false;
+    if (s.kv_disk != nullptr) s.kv_disk->reset_slot(s.kv_disk_slot);
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j) {
         QsaState& st = s.qsa_states[s.qsa_ord0 + j];
         if (st.kv_mode == 1) {
