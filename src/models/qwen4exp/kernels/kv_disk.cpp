@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <bit>
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <type_traits>
@@ -94,17 +95,20 @@ void free_direct_mapped(uint8_t*& h, uint8_t*& d) {
 
 }  // namespace
 
+static_assert(offsetof(KvDiskDoorbell, req_seq) == 64 && offsetof(KvDiskDoorbell, done_seq) == 128,
+              "KvDiskDoorbell req_seq/done_seq must stay on separate 64-byte cache lines");
+
 KvDiskBacking::~KvDiskBacking() { release(); }
 
 bool KvDiskBacking::init(const std::string& dir, int n_layers, int64_t max_blocks, const QsaShapes& s, std::string& err,
-                         int64_t ring_blocks, int64_t staging_blocks, int fmt) {
+                         int64_t ring_blocks, int64_t staging_blocks, int fmt, int n_slots) {
     release();
 
     if (dir.empty()) {
         err = "kv_disk: --kv-disk directory is empty";
         return false;
     }
-    if (n_layers <= 0 || max_blocks <= 0 || ring_blocks <= 0 || staging_blocks <= 0) {
+    if (n_layers <= 0 || n_slots <= 0 || max_blocks <= 0 || ring_blocks <= 0 || staging_blocks <= 0) {
         err = "kv_disk: invalid dimensions for backing store";
         return false;
     }
@@ -142,7 +146,9 @@ bool KvDiskBacking::init(const std::string& dir, int n_layers, int64_t max_block
         return false;
     }
 
-    n_layers_ = n_layers;
+    n_qsa_layers_ = n_layers;
+    n_slots_ = n_slots;
+    n_layers_ = n_layers * n_slots;
     max_blocks_ = max_blocks;
     ring_blocks_ = ring_blocks;
     staging_blocks_ = staging_blocks;
@@ -165,6 +171,7 @@ bool KvDiskBacking::init(const std::string& dir, int n_layers, int64_t max_block
 
     const size_t stage_code_bytes = (size_t) staging_blocks_ * (size_t) page_bytes_;
     if (!alloc_pin(1, &h_doorbell_, &d_doorbell_, "kv_disk doorbell") ||
+        !alloc_pin(n_slots_ > 1 ? staging_blocks_ : 0, &h_miss_owners_, &d_miss_owners_, "kv_disk miss_owners") ||
         !alloc_pin(staging_blocks_, &h_miss_blocks_, &d_miss_blocks_, "kv_disk miss_blocks") ||
         !alloc_pin(staging_blocks_, &h_miss_slots_, &d_miss_slots_, "kv_disk miss_slots") ||
         !alloc_pin((size_t) staging_blocks_ * 2 * (size_t) half_scale_elems_, &h_stage_scales_, &d_stage_scales_,
@@ -181,6 +188,14 @@ bool KvDiskBacking::init(const std::string& dir, int n_layers, int64_t max_block
     wait_abort_init();
 
     const size_t ring_idx_bytes = (size_t) staging_blocks_ * sizeof(int32_t);
+    if (n_slots_ > 1) {
+        if (cudaMalloc(&d_ring_owners_, ring_idx_bytes) != cudaSuccess) {
+            err = "kv_disk: cudaMalloc ring owner buffer failed";
+            cleanup_on_fail();
+            return false;
+        }
+        actual_bytes_.vram += ring_idx_bytes;
+    }
     if (cudaMalloc(&d_ring_blocks_, ring_idx_bytes) != cudaSuccess) {
         err = "kv_disk: cudaMalloc ring index buffers failed";
         cleanup_on_fail();
@@ -237,6 +252,10 @@ void KvDiskBacking::release() {
     platform::DirectFile::free_aligned(h_flush_buf_);
     h_flush_buf_ = nullptr;
 
+    if (d_ring_owners_ != nullptr) {
+        cudaFree(d_ring_owners_);
+        d_ring_owners_ = nullptr;
+    }
     if (d_ring_blocks_ != nullptr) {
         cudaFree(d_ring_blocks_);
         d_ring_blocks_ = nullptr;
@@ -251,6 +270,7 @@ void KvDiskBacking::release() {
     }
 
     free_mapped(h_doorbell_, d_doorbell_);
+    free_mapped(h_miss_owners_, d_miss_owners_);
     free_mapped(h_miss_blocks_, d_miss_blocks_);
     free_mapped(h_miss_slots_, d_miss_slots_);
     free_direct_mapped(h_stage_codes_, d_stage_codes_);
@@ -264,6 +284,8 @@ void KvDiskBacking::release() {
     run_scratch_.shrink_to_fit();
     actual_bytes_ = KvDiskBytes{};
     registered_ring_bytes_ = 0;
+    n_qsa_layers_ = 0;
+    n_slots_ = 1;
     n_layers_ = 0;
     max_blocks_ = 0;
     ring_blocks_ = 0;
@@ -311,7 +333,7 @@ bool KvDiskBacking::register_layer(int layer, int8_t* ring_k, int8_t* ring_v, ui
 }
 
 uint64_t KvDiskBacking::file_offset(int layer, int64_t block_id) const {
-    return (uint64_t) ((layer * max_blocks_) + block_id) * (uint64_t) page_bytes_;
+    return ((uint64_t) layer * (uint64_t) max_blocks_ + (uint64_t) block_id) * (uint64_t) page_bytes_;
 }
 
 bool KvDiskBacking::flush_committed(int layer, int64_t upto_blocks, std::string& err) {
@@ -371,13 +393,23 @@ bool KvDiskBacking::flush_committed(int layer, int64_t upto_blocks, std::string&
     return true;
 }
 
-bool KvDiskBacking::flush_all_layers(int64_t upto_blocks, std::string& err, int64_t min_batch) {
-    for (int l = 0; l < n_layers_; ++l) {
+bool KvDiskBacking::flush_slot_layers(int slot_id, int64_t upto_blocks, std::string& err, int64_t min_batch) {
+    if (slot_id < 0 || slot_id >= n_slots_) {
+        err = "kv_disk: invalid slot_id in flush_slot_layers";
+        return false;
+    }
+    const int lo = slot_id * n_qsa_layers_;
+    const int hi = lo + n_qsa_layers_;
+    for (int l = lo; l < hi; ++l) {
         if (!layers_[(size_t) l].registered) continue;
         if (upto_blocks - layers_[(size_t) l].flushed_blocks < min_batch) continue;
         if (!flush_committed(l, upto_blocks, err)) return false;
     }
     return true;
+}
+
+bool KvDiskBacking::flush_all_layers(int64_t upto_blocks, std::string& err, int64_t min_batch) {
+    return flush_slot_layers(0, upto_blocks, err, min_batch);
 }
 
 bool KvDiskBacking::flush_from_stage(int layer, const QsaAttnPools& stage, int64_t b0, int64_t count, void* stream,
@@ -596,12 +628,19 @@ bool KvDiskBacking::copy_tail_block_to_ring(int layer, const QsaAttnPools& stage
     return true;
 }
 
-bool KvDiskBacking::prepare_decode_pos(int64_t pos, int64_t page_size, bool& rewound, std::string& err) {
+bool KvDiskBacking::prepare_slot_decode_pos(int slot_id, int64_t pos, int64_t page_size, bool& rewound,
+                                            std::string& err) {
     rewound = false;
     if (!initialized_.load(std::memory_order_acquire) || pos < 0 || page_size <= 0) return true;
+    if (slot_id < 0 || slot_id >= n_slots_) {
+        err = "kv_disk: invalid slot_id in prepare_slot_decode_pos";
+        return false;
+    }
     const int64_t blk = pos / page_size;
     const bool partial = (pos % page_size) != 0;
-    for (int l = 0; l < n_layers_; ++l) {
+    const int lo = slot_id * n_qsa_layers_;
+    const int hi = lo + n_qsa_layers_;
+    for (int l = lo; l < hi; ++l) {
         LayerState& L = layers_[(size_t) l];
         if (!L.registered || blk >= L.flushed_blocks) continue;
         rewound = true;
@@ -630,6 +669,10 @@ bool KvDiskBacking::prepare_decode_pos(int64_t pos, int64_t page_size, bool& rew
     return true;
 }
 
+bool KvDiskBacking::prepare_decode_pos(int64_t pos, int64_t page_size, bool& rewound, std::string& err) {
+    return prepare_slot_decode_pos(0, pos, page_size, rewound, err);
+}
+
 void KvDiskBacking::reset_state() {
     error_latched_.store(false, std::memory_order_release);
     {
@@ -641,8 +684,16 @@ void KvDiskBacking::reset_state() {
         h_doorbell_->miss_count = 0;
         h_doorbell_->ring_count = 0;
         h_doorbell_->failed = 0;
+        h_doorbell_->multi_owner = 0;
     }
     for (int l = 0; l < (int) layers_.size(); ++l) publish_flushed(l, 0);
+}
+
+void KvDiskBacking::reset_slot(int slot_id) {
+    if (slot_id < 0 || slot_id >= n_slots_) return;
+    const int lo = slot_id * n_qsa_layers_;
+    const int hi = lo + n_qsa_layers_;
+    for (int l = lo; l < hi && l < (int) layers_.size(); ++l) publish_flushed(l, 0);
 }
 
 void KvDiskBacking::rewind_blocks(int layer, int64_t new_blocks) {
@@ -654,8 +705,10 @@ KvDiskDev KvDiskBacking::dev_for_layer(int layer) const {
     KvDiskDev d{};
     d.doorbell = d_doorbell_;
     d.dev_ctl = d_dev_ctl_;
+    d.miss_owners = d_miss_owners_;
     d.miss_blocks = d_miss_blocks_;
     d.miss_slots = d_miss_slots_;
+    d.ring_owners = d_ring_owners_;
     d.ring_blocks = d_ring_blocks_;
     d.ring_slots = d_ring_slots_;
     d.stage_codes = d_stage_codes_;
@@ -666,6 +719,13 @@ KvDiskDev KvDiskBacking::dev_for_layer(int layer) const {
     d.half_code_bytes = half_code_bytes_;
     d.half_scale_bytes = half_scale_bytes_;
     d.fmt = fmt_;
+    d.n_qsa_layers = n_qsa_layers_;
+    return d;
+}
+
+KvDiskDev KvDiskBacking::dev_for_batch(int qsa_layer) const {
+    KvDiskDev d = dev_for_layer(qsa_layer);
+    d.flushed_blocks = d_flushed_blocks_;
     return d;
 }
 
@@ -751,7 +811,8 @@ void KvDiskBacking::worker_loop() {
         std::atomic_thread_fence(std::memory_order_acquire);
         const uint32_t layer = h_doorbell_->layer;
         const uint32_t count = h_doorbell_->miss_count;
-        handle_read_batch(layer, count);
+        const bool multi_owner = h_doorbell_->multi_owner != 0;
+        handle_read_batch(layer, count, multi_owner);
         handled_seq = req;
         std::atomic_thread_fence(std::memory_order_release);
         h_doorbell_->done_seq = req;
@@ -760,17 +821,18 @@ void KvDiskBacking::worker_loop() {
     }
 }
 
-void KvDiskBacking::handle_read_batch(uint32_t layer, uint32_t count) {
+void KvDiskBacking::handle_read_batch(uint32_t layer, uint32_t count, bool multi_owner) {
     if (error_latched_.load(std::memory_order_acquire)) {
         h_doorbell_->failed = 1;
         return;
     }
-    if (layer >= (uint32_t) n_layers_ || count == 0 || (int64_t) count > staging_blocks_) {
+    if (count == 0 || (int64_t) count > staging_blocks_ ||
+        (multi_owner ? (layer >= (uint32_t) n_qsa_layers_ || h_miss_owners_ == nullptr)
+                     : (layer >= (uint32_t) n_layers_))) {
         latch_error("kv_disk: invalid read request metadata");
         return;
     }
-    const LayerState& L = layers_[(size_t) layer];
-    if (!L.registered) {
+    if (!multi_owner && !layers_[(size_t) layer].registered) {
         latch_error("kv_disk: read requested for unregistered layer");
         return;
     }
@@ -783,26 +845,43 @@ void KvDiskBacking::handle_read_batch(uint32_t layer, uint32_t count) {
     std::string err;
 
     miss_scratch_.resize(count);
-    int32_t prev_blk = -1;
+    uint64_t prev_key = 0;
     bool sorted = true;
     for (uint32_t i = 0; i < count; ++i) {
+        int32_t stream_id = (int32_t) layer;
+        if (multi_owner) {
+            const int32_t owner = h_miss_owners_[i];
+            if (owner < 0 || owner >= n_slots_) {
+                latch_error("kv_disk: read requested for out-of-range owner " + std::to_string(owner));
+                return;
+            }
+            stream_id = owner * n_qsa_layers_ + (int32_t) layer;
+            if (!layers_[(size_t) stream_id].registered) {
+                latch_error("kv_disk: read requested for unregistered slot layer");
+                return;
+            }
+        }
         const int32_t blk = h_miss_blocks_[i];
-        if (blk < 0 || (int64_t) blk >= L.flushed_blocks) {
+        if (blk < 0 || (int64_t) blk >= layers_[(size_t) stream_id].flushed_blocks) {
             latch_error("kv_disk: read requested for out-of-range or un-flushed block " + std::to_string(blk));
             return;
         }
-        if (blk < prev_blk) sorted = false;
-        prev_blk = blk;
-        miss_scratch_[i] = ((uint64_t) (uint32_t) blk << 32) | (uint64_t) (uint32_t) h_miss_slots_[i];
+        const uint64_t key = ((uint64_t) (uint32_t) stream_id << 32) | (uint64_t) (uint32_t) blk;
+        if (i > 0 && key < prev_key) sorted = false;
+        prev_key = key;
+        miss_scratch_[i] = MissEntry{key, h_miss_slots_[i]};
     }
-    if (!sorted) std::sort(miss_scratch_.begin(), miss_scratch_.end());
+    if (!sorted) {
+        std::sort(miss_scratch_.begin(), miss_scratch_.end(),
+                  [](const MissEntry& a, const MissEntry& b) { return a.key < b.key; });
+    }
 
     run_scratch_.clear();
     for (uint32_t r = 0; r < count;) {
-        const int32_t start_blk = (int32_t) (miss_scratch_[r] >> 32);
+        const uint64_t start_key = miss_scratch_[r].key;
         uint32_t len = 1;
         while (r + len < count && len < kMaxCoalesceBlocks &&
-               (int32_t) (miss_scratch_[r + len] >> 32) == start_blk + (int32_t) len) {
+               miss_scratch_[r + len].key == start_key + (uint64_t) len) {
             ++len;
         }
         run_scratch_.push_back(((uint64_t) r << 32) | (uint64_t) len);
@@ -821,9 +900,11 @@ void KvDiskBacking::handle_read_batch(uint32_t layer, uint32_t count) {
                 const uint32_t r_idx = next_run + i;
                 const uint32_t start = (uint32_t) (run_scratch_[r_idx] >> 32);
                 const uint32_t n_blks = (uint32_t) (run_scratch_[r_idx] & 0xFFFFFFFFull);
-                const int32_t blk0 = (int32_t) (miss_scratch_[start] >> 32);
+                const uint64_t k0 = miss_scratch_[start].key;
+                const int stream_id = (int) (k0 >> 32);
+                const int32_t blk0 = (int32_t) (k0 & 0xFFFFFFFFull);
                 reqs[i] = platform::ReadRequest{
-                    file_offset((int) layer, blk0),
+                    file_offset(stream_id, blk0),
                     h_stage_codes_ + (size_t) start * page_bytes_,
                     n_blks * (uint32_t) page_bytes_,
                     (uint64_t) r_idx,
@@ -840,14 +921,16 @@ void KvDiskBacking::handle_read_batch(uint32_t layer, uint32_t count) {
         const uint32_t scales_target = (next_run < n_runs) ? (uint32_t) (run_scratch_[next_run] >> 32) : count;
         if (scales_done < scales_target) {
             for (; scales_done < scales_target; ++scales_done) {
-                const uint64_t packed = miss_scratch_[scales_done];
-                const int32_t blk = (int32_t) (packed >> 32);
-                if (!sorted) h_miss_slots_[scales_done] = (int32_t) (packed & 0xFFFFFFFFull);
+                const MissEntry& e = miss_scratch_[scales_done];
+                const int stream_id = (int) (e.key >> 32);
+                const int32_t blk = (int32_t) (e.key & 0xFFFFFFFFull);
+                if (!sorted) h_miss_slots_[scales_done] = e.slot;
                 if (half_scale_elems_ > 0) {   // FP16 has no scale tables (and a null staging scale buffer)
+                    const LayerState& Ls = layers_[(size_t) stream_id];
                     std::memcpy(h_stage_scales_ + (size_t) scales_done * 2 * (size_t) half_scale_elems_,
-                                L.h_k_scale.data() + (size_t) blk * (size_t) half_scale_elems_, (size_t) half_scale_bytes_);
+                                Ls.h_k_scale.data() + (size_t) blk * (size_t) half_scale_elems_, (size_t) half_scale_bytes_);
                     std::memcpy(h_stage_scales_ + ((size_t) scales_done * 2 + 1) * (size_t) half_scale_elems_,
-                                L.h_v_scale.data() + (size_t) blk * (size_t) half_scale_elems_, (size_t) half_scale_bytes_);
+                                Ls.h_v_scale.data() + (size_t) blk * (size_t) half_scale_elems_, (size_t) half_scale_bytes_);
                 }
             }
         }

@@ -336,7 +336,7 @@ bool Verifier::commit(int n_keep, std::string& err, int parts) {
         }
     if ((orig_parts & 1) && ss_->kv_disk != nullptr && next_ == nullptr) {
         const int64_t complete_blocks = (fl_.pos0 + n_keep) / shapes_of(*g_).page_size;
-        if (!ss_->kv_disk->flush_all_layers(complete_blocks, err, 64)) return false;
+        if (!ss_->kv_disk->flush_slot_layers(ss_->kv_disk_slot, complete_blocks, err, 64)) return false;
     }
     ms_commit += ms_since(t0);
     // tensor mode: rank 1's verifier commits the same rows (its own KV and states) in the same call

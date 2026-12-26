@@ -50,7 +50,9 @@ struct KvDiskDoorbell {
     volatile uint32_t miss_count;
     volatile uint32_t ring_count;
     volatile uint32_t failed;
-    uint64_t pad0_[4];
+    volatile uint32_t multi_owner;
+    uint32_t pad0a_;
+    uint64_t pad0_[3];
     volatile uint64_t req_seq;
     uint64_t pad1_[7];
     volatile uint64_t done_seq;
@@ -77,7 +79,10 @@ struct KvDiskDevCtl {
     int32_t wait_failed = 0;
 };
 inline KvDiskBytes kv_disk_bytes(const QsaShapes& s, int n_layers, int64_t max_blocks, int64_t staging_blocks,
-                                 int fmt = kKvInt8) {
+                                 int fmt = kKvInt8, int n_slots = 1) {
+    const uint64_t slots_u = (uint64_t) (n_slots > 1 ? n_slots : 1);
+    const uint64_t streams = (uint64_t) n_layers * slots_u;
+    const uint64_t owner_idx = n_slots > 1 ? (uint64_t) staging_blocks * sizeof(int32_t) : 0ull;
     const uint64_t elems = (uint64_t) s.n_head_kv * (uint64_t) s.page_size * (uint64_t) s.head_dim;
     const uint64_t half_code_bytes = elems * (fmt == kKvF16 ? 2ull : 1ull);   // K (or V): 1 B/elem int8, 2 B/elem fp16
     const uint64_t page_bytes = half_code_bytes * 2;                         // one block: K + V
@@ -86,12 +91,12 @@ inline KvDiskBytes kv_disk_bytes(const QsaShapes& s, int n_layers, int64_t max_b
                                      : 0;
     const uint64_t half_scale_bytes = scale_elems * 2;   // FP16 scales, K and V (int8 only)
     KvDiskBytes b;
-    b.pinned = sizeof(KvDiskDoorbell) + (uint64_t) staging_blocks * 2 * sizeof(int32_t) +
+    b.pinned = sizeof(KvDiskDoorbell) + (uint64_t) staging_blocks * 2 * sizeof(int32_t) + owner_idx +
                (uint64_t) staging_blocks * page_bytes +
-               (uint64_t) staging_blocks * 2 * half_scale_bytes + (uint64_t) n_layers * sizeof(int64_t);
-    b.pageable = (uint64_t) n_layers * (uint64_t) max_blocks * 2 * half_scale_bytes +   // per-layer scale tables
+               (uint64_t) staging_blocks * 2 * half_scale_bytes + streams * sizeof(int64_t);
+    b.pageable = streams * (uint64_t) max_blocks * 2 * half_scale_bytes +               // per-(slot,layer) scale tables
                  (uint64_t) kKvDiskFlushBatchBlocks * page_bytes;                       // h_flush_buf_
-    b.vram = (uint64_t) staging_blocks * 2 * sizeof(int32_t) + sizeof(KvDiskDevCtl);     // ring index buffers + dev ctl
+    b.vram = (uint64_t) staging_blocks * 2 * sizeof(int32_t) + owner_idx + sizeof(KvDiskDevCtl);
     return b;
 }
 
@@ -99,18 +104,21 @@ inline KvDiskBytes kv_disk_bytes(const QsaShapes& s, int n_layers, int64_t max_b
 struct KvDiskDev {
     KvDiskDoorbell* doorbell = nullptr;
     KvDiskDevCtl* dev_ctl = nullptr;
+    int32_t* miss_owners = nullptr;    ///< mapped host [staging_blocks] (multi-slot batch mode only)
     int32_t* miss_blocks = nullptr;    ///< mapped host [staging_blocks]
     int32_t* miss_slots = nullptr;     ///< mapped host [staging_blocks]
+    int32_t* ring_owners = nullptr;    ///< device [staging_blocks] (multi-slot batch mode only)
     int32_t* ring_blocks = nullptr;    ///< device [staging_blocks]
     int32_t* ring_slots = nullptr;     ///< device [staging_blocks]
     uint8_t* stage_codes = nullptr;    ///< mapped host [staging_blocks * (2 * half_code_bytes)] (INT8 codes or FP16 K+V)
     uint16_t* stage_scales = nullptr;  ///< mapped host [staging_blocks * 2 * half_scale_elems] (int8 only)
     int64_t max_blocks = 0;
     int64_t staging_blocks = 0;
-    const volatile int64_t* flushed_blocks = nullptr;   ///< mapped [1] device pointer for this layer
+    const volatile int64_t* flushed_blocks = nullptr;   ///< mapped [1] (solo) or [n_slots * n_qsa_layers] (batch)
     int half_code_bytes = 0;
     int half_scale_bytes = 0;
     int fmt = 0;                                       ///< kKvInt8 (codes + scales) or kKvF16 (raw fp16 K/V)
+    int n_qsa_layers = 0;                              ///< QSA layers per conversation slot (stride in flushed_blocks)
 };
 
 struct KvDiskCounters {
@@ -134,9 +142,10 @@ public:
 
     /// Initializes the backing file in `dir`, shared staging buffers, and the host I/O worker.
     /// `fmt`: kKvInt8 (default; 4096 B codes + per-64 FP16 scales) or kKvF16 (unquantized; 8192 B raw FP16 K/V).
+    /// `n_slots`: concurrent conversation slots sharing this backing file (default 1); stream_id = slot * n_layers + qsa_layer.
     bool init(const std::string& dir, int n_layers, int64_t max_blocks, const QsaShapes& s, std::string& err,
               int64_t ring_blocks = kKvDiskDefaultRingBlocks, int64_t staging_blocks = kKvDiskMaxWindowBlocks,
-              int fmt = kKvInt8);
+              int fmt = kKvInt8, int n_slots = 1);
 
     /// Stops the worker, releases CUDA/host buffers, and closes the backing file (DirectFile cleans it up on close).
     void release();
@@ -150,8 +159,11 @@ public:
     /// Flushes committed blocks `[flushed_blocks, upto_blocks)` from layer's host circular ring to disk.
     bool flush_committed(int layer, int64_t upto_blocks, std::string& err);
 
-    /// Flushes committed blocks `[flushed_blocks, upto_blocks)` for all registered layers when at least `min_batch`
-    /// new blocks are pending.
+    /// Flushes committed blocks `[flushed_blocks, upto_blocks)` for all registered layers of conversation `slot_id`
+    /// when at least `min_batch` new blocks are pending.
+    bool flush_slot_layers(int slot_id, int64_t upto_blocks, std::string& err, int64_t min_batch = 1);
+
+    /// Flushes committed blocks `[flushed_blocks, upto_blocks)` for all registered layers (slot 0 in multi-slot mode).
     bool flush_all_layers(int64_t upto_blocks, std::string& err, int64_t min_batch = 1);
 
     /// Packs `[b0, b0 + count)` from GPU staging `stage[0..count)` and writes them synchronously to disk for `layer`.
@@ -176,18 +188,29 @@ public:
     bool copy_tail_block_to_ring(int layer, const QsaAttnPools& stage, int64_t block_id, void* stream,
                                  std::string& err);
 
-    /// Ensures decode at token `pos` has un-flushed state in the ring; rewinds `flushed_blocks` if `pos` steps back.
+    /// Ensures decode at token `pos` for `slot_id` has un-flushed state in its ring; rewinds `flushed_blocks` if `pos` steps back.
+    bool prepare_slot_decode_pos(int slot_id, int64_t pos, int64_t page_size, bool& rewound, std::string& err);
+
+    /// Ensures decode at token `pos` (slot 0) has un-flushed state in the ring; rewinds `flushed_blocks` if `pos` steps back.
     bool prepare_decode_pos(int64_t pos, int64_t page_size, bool& rewound, std::string& err);
 
-    /// Resets conversation state (flushed counts, latched errors, doorbell fail flag) without reallocating buffers.
+    /// Resets conversation state for all slots (flushed counts, latched errors, doorbell fail flag).
     void reset_state();
+
+    /// Resets flushed block counts for ONLY conversation `slot_id` without disturbing peer slots or doorbell state.
+    void reset_slot(int slot_id);
 
     /// Rewinds flushed block count on `layer` to `min(flushed_blocks, new_blocks)`.
     void rewind_blocks(int layer, int64_t new_blocks);
 
-    /// Returns device descriptor for `layer` (includes current `flushed_blocks`).
+    /// Returns device descriptor for one flat stream `layer` (solo mode).
     KvDiskDev dev_for_layer(int layer) const;
 
+    /// Returns device descriptor for multi-slot batch resolve on QSA layer ordinal `qsa_layer`.
+    KvDiskDev dev_for_batch(int qsa_layer) const;
+
+    int n_slots() const { return n_slots_; }
+    int n_qsa_layers() const { return n_qsa_layers_; }
     int64_t ring_blocks() const { return ring_blocks_; }
     int64_t staging_blocks() const { return staging_blocks_; }
     int64_t max_blocks() const { return max_blocks_; }
@@ -221,15 +244,22 @@ private:
         bool registered = false;
     };
 
+    struct MissEntry {
+        uint64_t key = 0;   ///< ((uint64_t) stream_id << 32) | (uint32_t) blk
+        int32_t slot = 0;
+    };
+
     void publish_flushed(int layer, int64_t blocks);
     uint64_t file_offset(int layer, int64_t block_id) const;
     void worker_loop();
-    void handle_read_batch(uint32_t layer, uint32_t count);
+    void handle_read_batch(uint32_t layer, uint32_t count, bool multi_owner = false);
     void latch_error(const std::string& msg);
 
     basalt::platform::DirectFile file_;
     std::string file_path_;
-    int n_layers_ = 0;
+    int n_qsa_layers_ = 0;
+    int n_slots_ = 1;
+    int n_layers_ = 0;   ///< total flat streams = n_qsa_layers_ * n_slots_
     int64_t max_blocks_ = 0;
     int64_t ring_blocks_ = 0;
     int64_t staging_blocks_ = 0;
@@ -243,6 +273,8 @@ private:
     // Pinned mapped host allocations (CPU writes/reads via host ptr, GPU via dev ptr).
     KvDiskDoorbell* h_doorbell_ = nullptr;
     KvDiskDoorbell* d_doorbell_ = nullptr;
+    int32_t* h_miss_owners_ = nullptr;
+    int32_t* d_miss_owners_ = nullptr;
     int32_t* h_miss_blocks_ = nullptr;
     int32_t* d_miss_blocks_ = nullptr;
     int32_t* h_miss_slots_ = nullptr;
@@ -255,13 +287,14 @@ private:
     int64_t* d_flushed_blocks_ = nullptr;
 
     // Device-only scratch for in-ring copy indices and per-call control state.
+    int32_t* d_ring_owners_ = nullptr;
     int32_t* d_ring_blocks_ = nullptr;
     int32_t* d_ring_slots_ = nullptr;
     KvDiskDevCtl* d_dev_ctl_ = nullptr;
 
     // 4KB-aligned host buffer for DirectFile write batching (safe under O_DIRECT / FILE_FLAG_NO_BUFFERING).
     uint8_t* h_flush_buf_ = nullptr;
-    std::vector<uint64_t> miss_scratch_;   ///< pre-reserved (blk, slot) pairs for handle_read_batch's sort
+    std::vector<MissEntry> miss_scratch_;  ///< pre-reserved ((stream_id, blk), slot) items for handle_read_batch's sort
     std::vector<uint64_t> run_scratch_;    ///< pre-reserved (start, n_blocks) runs of handle_read_batch
 
     std::vector<LayerState> layers_;
