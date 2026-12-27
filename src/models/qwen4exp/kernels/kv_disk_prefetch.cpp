@@ -56,6 +56,13 @@ bool KvDiskBacking::init_prefetch(std::string& err) {
     if (multi) {
         if (!alloc_pf_mapped_i32((size_t) pf_cap_, h_pf_owners_, d_pf_owners_, err, "kv_disk pf_owners")) return false;
         actual_bytes_.pinned += pf_blk_bytes;
+        if (n_qsa_layers_ > 0) {
+            if (!alloc_pf_mapped_i32((size_t) n_qsa_layers_, h_pf_last_miss_, d_pf_last_miss_, err,
+                                     "kv_disk pf_last_miss"))
+                return false;
+            for (int l = 0; l < n_qsa_layers_; ++l) h_pf_last_miss_[l] = -1;
+            actual_bytes_.pinned += (size_t) n_qsa_layers_ * sizeof(int32_t);
+        }
     }
     if (!alloc_pf_mapped_i32((size_t) pf_cap_, h_pf_blocks_, d_pf_blocks_, err, "kv_disk pf_blocks")) return false;
     actual_bytes_.pinned += pf_blk_bytes;
@@ -130,6 +137,11 @@ void KvDiskBacking::release_prefetch() {
         h_pf_blocks_ = nullptr;
     }
     d_pf_blocks_ = nullptr;
+    if (h_pf_last_miss_ != nullptr) {
+        cudaFreeHost(h_pf_last_miss_);
+        h_pf_last_miss_ = nullptr;
+    }
+    d_pf_last_miss_ = nullptr;
     if (d_idx_q8p_codes_ != nullptr) { cudaFree(d_idx_q8p_codes_); d_idx_q8p_codes_ = nullptr; }
     if (d_idx_q8p_scales_ != nullptr) { cudaFree(d_idx_q8p_scales_); d_idx_q8p_scales_ = nullptr; }
     if (d_idx_q8p_synced_ != nullptr) { cudaFree(d_idx_q8p_synced_); d_idx_q8p_synced_ = nullptr; }
@@ -193,6 +205,7 @@ KvDiskPrefetchDev KvDiskBacking::prefetch_dev_batch(int qsa_layer) const {
     d.pf_hist = d_pf_hist_;
     d.pf_ctl = d_pf_ctl_;
     d.flushed_blocks = d_flushed_blocks_;
+    d.last_disk_miss = d_pf_last_miss_;
     d.max_blocks = max_blocks_;
     d.pf_cap = pf_cap_;
     d.idx_dim = (int) shapes_.idx_dim;

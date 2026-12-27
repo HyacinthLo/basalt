@@ -39,6 +39,7 @@ struct KvDiskPrefetchDev {
     uint32_t* pf_hist = nullptr;           ///< device [max_rows * kKvDiskPfHistBins]
     int32_t* pf_ctl = nullptr;             ///< device [(solo: max_rows + 8) or (batch: 4 * max_rows + 8)]
     const volatile int64_t* flushed_blocks = nullptr;   ///< mapped host [1] (solo) or [n_slots * n_qsa_layers] (batch)
+    const volatile int32_t* last_disk_miss = nullptr;   ///< mapped host [n_qsa_layers] (batch): -1 cold, >=0 last miss
     int64_t max_blocks = 0;
     int64_t pf_cap = 0;
     int idx_dim = 0;

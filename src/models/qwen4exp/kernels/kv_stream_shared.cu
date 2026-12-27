@@ -333,6 +333,8 @@ __device__ void disk_prepare_shared_part(const KvSharedMap& m, const KvDiskDev& 
 
     if (s_placed == 0 && s_overflow == 0) {
         if (threadIdx.x == 0) {
+            if (multi_owner && d.last_disk_miss != nullptr && layer_arg >= 0 && layer_arg < d.n_qsa_layers)
+                d.last_disk_miss[layer_arg] = 0;
             d.dev_ctl->active_seq = 0;
             d.dev_ctl->ring_count = 0;
             d.dev_ctl->miss_count = 0;
@@ -429,6 +431,8 @@ __device__ void disk_prepare_shared_part(const KvSharedMap& m, const KvDiskDev& 
             __threadfence_system();
             active_seq = seq;
         }
+        if (multi_owner && d.last_disk_miss != nullptr && layer_arg >= 0 && layer_arg < d.n_qsa_layers)
+            d.last_disk_miss[layer_arg] = s_disk_n;
         d.dev_ctl->active_seq = active_seq;
         d.dev_ctl->ring_count = s_ring_n;
         d.dev_ctl->miss_count = s_disk_n;

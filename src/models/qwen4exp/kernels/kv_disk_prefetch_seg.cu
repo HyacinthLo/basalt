@@ -145,8 +145,11 @@ __device__ void seg_score_hist_thresh_stage(QsaSegTable seg_tab, KvDiskPrefetchD
 
     if (tid == 0) {
         int lim = 0;
-        if (sl.pooled != nullptr && sl.pooled_stride >= kSegDim && (sl.pooled_stride & 3) == 0 &&
-            sl.page_table != nullptr && pf.flushed_blocks != nullptr && pf.n_qsa_layers > 0) {
+        const int prev_miss = (pf.last_disk_miss != nullptr) ? pf.last_disk_miss[pf.layer] : -1;
+        const int skip_thresh = static_cast<int>(gridDim.y) * 4;
+        if ((prev_miss < 0 || prev_miss >= skip_thresh) && sl.pooled != nullptr && sl.pooled_stride >= kSegDim &&
+            (sl.pooled_stride & 3) == 0 && sl.page_table != nullptr && pf.flushed_blocks != nullptr &&
+            pf.n_qsa_layers > 0) {
             const int64_t fl = pf.flushed_blocks[(int64_t) owner * pf.n_qsa_layers + pf.layer];
             int64_t lim64 = fl < pf.max_blocks ? fl : pf.max_blocks;
             lim = static_cast<int>(lim64);
@@ -314,7 +317,13 @@ __device__ void seg_collect_stage(QsaSegTable seg_tab, KvDiskPrefetchDev pf, con
             int active = 0;
             for (int j = 0; j < n_seg; ++j)
                 if (pf.pf_ctl[kCtlSegLimOff + j] > 0) ++active;
-            int cap = active > 0 ? static_cast<int>(pf.pf_cap / active) : static_cast<int>(pf.pf_cap);
+            int budget = static_cast<int>(pf.pf_cap);
+            const int prev_miss = (pf.last_disk_miss != nullptr) ? pf.last_disk_miss[pf.layer] : -1;
+            if (prev_miss >= 0) {
+                const int dyn = prev_miss * 2 + active * 32;
+                if (dyn < budget) budget = dyn;
+            }
+            int cap = active > 0 ? (budget / active) : budget;
             if (cap < 1) cap = 1;
             if (cap > static_cast<int>(pf.pf_cap)) cap = static_cast<int>(pf.pf_cap);
             s_seg_cap = cap;
@@ -336,40 +345,52 @@ __device__ void seg_collect_stage(QsaSegTable seg_tab, KvDiskPrefetchDev pf, con
         const int max_emit = static_cast<int>(pf.pf_cap);
         const int lane = tid & 31;
         const int stride = n_cta_per_seg * kSegThreads;
-        for (int b_base = cta * kSegThreads; b_base < lim; b_base += stride) {
-            int seg_now = 0;
-            if (lane == 0) seg_now = __ldcg(&pf.pf_ctl[kCtlSegEmitOff + seg_idx]);
-            seg_now = __shfl_sync(0xffffffffu, seg_now, 0);
-            if (seg_now >= seg_cap) break;
-            const int b = b_base + tid;
-            bool take = false;
-            if (b < lim && __ldg(pt + b) == -1) {
-                for (int t = 0; t < len; ++t) {
-                    if (__ldg(pf_scores + (int64_t) (first + t) * pf.max_blocks + b) >= s_cut[t]) {
-                        take = true;
-                        break;
+        // Two-pass consensus priority: Pass 0 sweeps high-confidence blocks across [0, lim) (>=2 agreeing draft rows,
+        // single-row segment, or >=3 bin margin above cutoff); Pass 1 fills any remaining budget with single-row hits.
+        for (int pass = 0; pass < 2; ++pass) {
+            if (pass == 1 && len <= 1) break;
+            for (int b_base = cta * kSegThreads; b_base < lim; b_base += stride) {
+                int seg_now = 0;
+                if (lane == 0) seg_now = __ldcg(&pf.pf_ctl[kCtlSegEmitOff + seg_idx]);
+                seg_now = __shfl_sync(0xffffffffu, seg_now, 0);
+                if (seg_now >= seg_cap) break;
+                const int b = b_base + tid;
+                bool take = false;
+                if (b < lim && __ldg(pt + b) == -1) {
+                    int hits = 0;
+                    int best_margin = -1;
+                    for (int t = 0; t < len; ++t) {
+                        const uint8_t sc = __ldg(pf_scores + (int64_t) (first + t) * pf.max_blocks + b);
+                        const uint8_t cut = s_cut[t];
+                        if (sc >= cut) {
+                            ++hits;
+                            const int margin = static_cast<int>(sc) - static_cast<int>(cut);
+                            if (margin > best_margin) best_margin = margin;
+                        }
                     }
+                    const bool high_conf = (hits >= 2) || (len == 1 && hits >= 1) || (hits >= 1 && best_margin >= 3);
+                    take = (pass == 0) ? high_conf : (hits == 1 && !high_conf);
                 }
-            }
-            const unsigned mask = __ballot_sync(0xffffffffu, take);
-            if (mask != 0u) {
-                const int n_take = __popc(mask);
-                int seg_base = 0;
-                if (lane == 0) seg_base = atomicAdd(&pf.pf_ctl[kCtlSegEmitOff + seg_idx], n_take);
-                seg_base = __shfl_sync(0xffffffffu, seg_base, 0);
-                const int rank = __popc(mask & ((1u << lane) - 1u));
-                const bool emit = take && (seg_base + rank < seg_cap);
-                const unsigned emask = __ballot_sync(0xffffffffu, emit);
-                if (emask != 0u) {
-                    const int n_emit = __popc(emask);
-                    int gbase = 0;
-                    if (lane == 0) gbase = atomicAdd(&pf.pf_ctl[kCtlCountOff], n_emit);
-                    gbase = __shfl_sync(0xffffffffu, gbase, 0);
-                    if (emit) {
-                        const int idx = gbase + __popc(emask & ((1u << lane) - 1u));
-                        if (idx < max_emit) {
-                            pf.pf_owners[idx] = owner;
-                            pf.pf_blocks[idx] = b;
+                const unsigned mask = __ballot_sync(0xffffffffu, take);
+                if (mask != 0u) {
+                    const int n_take = __popc(mask);
+                    int seg_base = 0;
+                    if (lane == 0) seg_base = atomicAdd(&pf.pf_ctl[kCtlSegEmitOff + seg_idx], n_take);
+                    seg_base = __shfl_sync(0xffffffffu, seg_base, 0);
+                    const int rank = __popc(mask & ((1u << lane) - 1u));
+                    const bool emit = take && (seg_base + rank < seg_cap);
+                    const unsigned emask = __ballot_sync(0xffffffffu, emit);
+                    if (emask != 0u) {
+                        const int n_emit = __popc(emask);
+                        int gbase = 0;
+                        if (lane == 0) gbase = atomicAdd(&pf.pf_ctl[kCtlCountOff], n_emit);
+                        gbase = __shfl_sync(0xffffffffu, gbase, 0);
+                        if (emit) {
+                            const int idx = gbase + __popc(emask & ((1u << lane) - 1u));
+                            if (idx < max_emit) {
+                                pf.pf_owners[idx] = owner;
+                                pf.pf_blocks[idx] = b;
+                            }
                         }
                     }
                 }

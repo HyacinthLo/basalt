@@ -116,6 +116,7 @@ inline KvDiskBytes kv_disk_bytes(const QsaShapes& s, int n_layers, int64_t max_b
     const bool multi = n_slots > 1;
     const uint64_t pf_cap = static_cast<uint64_t>(kv_disk_prefetch_cap(staging_blocks, n_slots));
     const uint64_t pf_owner_pin = multi ? pf_cap * sizeof(int32_t) : 0ull;
+    const uint64_t pf_miss_pin = multi ? (uint64_t) n_layers * sizeof(int32_t) : 0ull;
     const uint64_t q8p_vram = (!multi && s.idx_dim > 0)
                                   ? (uint64_t) n_layers * (uint64_t) max_blocks * ((uint64_t) s.idx_dim + sizeof(uint16_t)) +
                                         (uint64_t) n_layers * sizeof(int32_t)
@@ -125,7 +126,7 @@ inline KvDiskBytes kv_disk_bytes(const QsaShapes& s, int n_layers, int64_t max_b
     const uint64_t pf_vram = pf_rows * (uint64_t) kKvDiskPfHistBins * sizeof(uint32_t) + pf_ctl_ints * sizeof(int32_t);
     KvDiskBytes b;
     b.pinned = sizeof(KvDiskDoorbell) + (uint64_t) staging_blocks * 2 * sizeof(int32_t) + owner_idx +
-               pf_cap * sizeof(int32_t) + pf_owner_pin +
+               pf_cap * sizeof(int32_t) + pf_owner_pin + pf_miss_pin +
                (uint64_t) staging_blocks * page_bytes +
                (uint64_t) staging_blocks * 2 * half_scale_bytes + streams * sizeof(int64_t);
     b.pageable = streams * (uint64_t) max_blocks * 2 * half_scale_bytes +               // per-(slot,layer) scale tables
@@ -151,6 +152,7 @@ struct KvDiskDev {
     int64_t max_blocks = 0;
     int64_t staging_blocks = 0;
     const volatile int64_t* flushed_blocks = nullptr;   ///< mapped [1] (solo) or [n_slots * n_qsa_layers] (batch)
+    int32_t* last_disk_miss = nullptr;                  ///< mapped [n_qsa_layers] (batch): last window exact miss count
     int half_code_bytes = 0;
     int half_scale_bytes = 0;
     int fmt = 0;                                       ///< kKvInt8 (codes + scales) or kKvF16 (raw fp16 K/V)
@@ -388,6 +390,8 @@ private:
     int32_t* d_pf_owners_ = nullptr;
     int32_t* h_pf_blocks_ = nullptr;
     int32_t* d_pf_blocks_ = nullptr;
+    int32_t* h_pf_last_miss_ = nullptr;
+    int32_t* d_pf_last_miss_ = nullptr;
     uint8_t* h_pf_codes_ = nullptr;
     int8_t* d_idx_q8p_codes_ = nullptr;
     uint16_t* d_idx_q8p_scales_ = nullptr;

@@ -260,6 +260,25 @@ void KvDiskBacking::release() {
         worker_.join();
     }
     drain_pending_.store(false, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lk(cnt_mu_);
+        if (counters_.read_batches > 0) {
+            const double rec = counters_.disk_reads > 0
+                                   ? 100.0 * (double) counters_.prefetch_hits / (double) counters_.disk_reads
+                                   : 0.0;
+            const double prec = counters_.prefetch_reads > 0
+                                    ? 100.0 * (double) counters_.prefetch_hits / (double) counters_.prefetch_reads
+                                    : 0.0;
+            basalt::log::info("basalt kv_disk",
+                              "summary: batches=%llu reads=%llu (%.1f MiB) pf_batches=%llu pf_reads=%llu pf_hits=%llu "
+                              "(recall=%.1f%% prec=%.1f%%)",
+                              (unsigned long long) counters_.read_batches, (unsigned long long) counters_.disk_reads,
+                              (double) counters_.bytes_read / 1048576.0,
+                              (unsigned long long) counters_.prefetch_batches,
+                              (unsigned long long) counters_.prefetch_reads,
+                              (unsigned long long) counters_.prefetch_hits, rec, prec);
+        }
+    }
 
     file_.close();
     file_path_.clear();
@@ -315,6 +334,7 @@ void KvDiskBacking::publish_flushed(int layer, int64_t blocks) {
         std::atomic_thread_fence(std::memory_order_release);
         h_flushed_blocks_[layer] = blocks;
     }
+    if (h_pf_last_miss_ != nullptr && n_qsa_layers_ > 0) h_pf_last_miss_[layer % n_qsa_layers_] = -1;
 }
 
 bool KvDiskBacking::register_layer(int layer, int8_t* ring_k, int8_t* ring_v, uint16_t* ring_ks, uint16_t* ring_vs,
@@ -560,6 +580,7 @@ KvDiskDev KvDiskBacking::dev_for_layer(int layer) const {
 KvDiskDev KvDiskBacking::dev_for_batch(int qsa_layer) const {
     KvDiskDev d = dev_for_layer(qsa_layer);
     d.flushed_blocks = d_flushed_blocks_;
+    d.last_disk_miss = d_pf_last_miss_;
     return d;
 }
 
