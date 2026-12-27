@@ -519,7 +519,7 @@ void run_bench(cudaStream_t st, const std::string& dir, int iters) {
         ck(cudaMemcpy(mp[o], hp.data(), hp.size() * 4, cudaMemcpyHostToDevice), "up mp");
         mpt[o] = dalloc<int32_t>(hpt.size());
         ck(cudaMemcpy(mpt[o], hpt.data(), hpt.size() * 4, cudaMemcpyHostToDevice), "up mpt");
-        msl[o] = k::QsaSegSlot{}; msl[o].page_table = mpt[o]; msl[o].idx_pooled = mp[o]; msl[o].idx_pooled_stride = kIdxDim;
+        msl[o] = k::QsaSegSlot{}; msl[o].page_table = mpt[o]; msl[o].pooled = mp[o]; msl[o].pooled_stride = kIdxDim;
         mseg[o] = k::QsaSeg{o, o * rps, rps, 0};
     }
     k::QsaSegSlot* d_msl = dalloc<k::QsaSegSlot>(n_own);
@@ -630,8 +630,8 @@ int test_seg_bf16_selector_parity(cudaStream_t st, const std::string& dir) {
         ck(cudaMemcpy(d_pt[o], h_pt.data(), (size_t) n_blocks * 4, cudaMemcpyHostToDevice), "up pt");
         h_slots[o] = k::QsaSegSlot{};
         h_slots[o].page_table = d_pt[o];
-        h_slots[o].idx_pooled = d_pooled[o];
-        h_slots[o].idx_pooled_stride = kIdxDim;
+        h_slots[o].pooled = d_pooled[o];
+        h_slots[o].pooled_stride = kIdxDim;
     }
 
     std::vector<float> h_q((size_t) n_rows * kIdxQHeads * kIdxDim);
@@ -822,7 +822,7 @@ int test_e2e_multislot_prefetch_resolve_parity(cudaStream_t st, const std::strin
             sl.k_q = pool.dev.k_q; sl.v_q = pool.dev.v_q;
             sl.k_scale = pool.dev.k_scale; sl.v_scale = pool.dev.v_scale;
             sl.page_table = pt; sl.host = ring.dev;
-            sl.idx_pooled = d_pooled[o]; sl.idx_pooled_stride = kIdxDim;
+            sl.pooled = d_pooled[o]; sl.pooled_stride = kIdxDim;
         };
         fill(hs_ref[o], slots_ref, r_ref[o], pts_ref[o]);
         fill(hs_pf[o], slots_pf, r_pf[o], pts_pf[o]);

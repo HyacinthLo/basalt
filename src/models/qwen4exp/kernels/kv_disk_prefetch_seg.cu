@@ -145,7 +145,7 @@ __device__ void seg_score_hist_thresh_stage(QsaSegTable seg_tab, KvDiskPrefetchD
 
     if (tid == 0) {
         int lim = 0;
-        if (sl.idx_pooled != nullptr && sl.idx_pooled_stride >= kSegDim && (sl.idx_pooled_stride & 3) == 0 &&
+        if (sl.pooled != nullptr && sl.pooled_stride >= kSegDim && (sl.pooled_stride & 3) == 0 &&
             sl.page_table != nullptr && pf.flushed_blocks != nullptr && pf.n_qsa_layers > 0) {
             const int64_t fl = pf.flushed_blocks[(int64_t) owner * pf.n_qsa_layers + pf.layer];
             int64_t lim64 = fl < pf.max_blocks ? fl : pf.max_blocks;
@@ -205,8 +205,8 @@ __device__ void seg_score_hist_thresh_stage(QsaSegTable seg_tab, KvDiskPrefetchD
                             const int b = b0 + rr;
                             const float4 v =
                                 (full_chunk || b < lim)
-                                    ? __ldg(reinterpret_cast<const float4*>(sl.idx_pooled +
-                                                                            (int64_t) b * sl.idx_pooled_stride + dim_off) +
+                                    ? __ldg(reinterpret_cast<const float4*>(sl.pooled +
+                                                                            (int64_t) b * sl.pooled_stride + dim_off) +
                                             sub16)
                                     : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                             *reinterpret_cast<uint2*>(&s_k[warp][rr][sub16 * 2]) =
