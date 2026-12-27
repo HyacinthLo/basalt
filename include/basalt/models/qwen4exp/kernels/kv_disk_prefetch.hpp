@@ -9,34 +9,42 @@
 #include <cstdint>
 
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
 
 namespace basalt::kernels {
 
 struct KvDiskDoorbell;
 
-/// Maximum verify-window query rows handled by the disk prefetch histogram.
+/// Maximum verify-window query rows handled by the solo disk prefetch histogram.
 inline constexpr int kKvDiskPfMaxRows = 8;
+/// Maximum batch verify-window query rows handled by the multi-slot disk prefetch histogram.
+inline constexpr int kKvDiskPfMaxBatchRows = 64;
 /// Monotone positive-float histogram bins (256 bins across [2^-6, 2^+10], 6.25% step per bin).
 inline constexpr int kKvDiskPfHistBins = 256;
-/// Upper bound on host prefetch staging capacity in blocks (8 MiB INT8 / 16 MiB FP16 pageable aligned).
+/// Upper bound on solo host prefetch staging capacity in blocks (8 MiB INT8 / 16 MiB FP16 pageable aligned).
 inline constexpr int64_t kKvDiskMaxPrefetchBlocks = 2048;
+/// Upper bound on multi-slot host prefetch staging capacity in blocks (16 MiB INT8 / 32 MiB FP16 pageable aligned).
+inline constexpr int64_t kKvDiskMaxBatchPrefetchBlocks = 4096;
 /// Default predicted top-K per query row for R[L-1.5] prefetch.
 inline constexpr int kKvDiskPrefetchTopK = 512;
 
 /// Device-side descriptor for one QSA layer's async disk prefetch.
 struct KvDiskPrefetchDev {
     KvDiskDoorbell* doorbell = nullptr;
+    int32_t* pf_owners = nullptr;          ///< mapped host [pf_cap] (multi-slot batch mode only)
     int32_t* pf_blocks = nullptr;          ///< mapped host [pf_cap]
-    int8_t* idx_q8p_codes = nullptr;       ///< device [max_blocks * idx_dim], contiguous for this layer
-    uint16_t* idx_q8p_scales = nullptr;    ///< device [max_blocks], FP16 per-block absmax/127 scale
-    int32_t* idx_q8p_synced = nullptr;     ///< device [1], blocks quantized so far for this layer
-    uint32_t* pf_hist = nullptr;           ///< device [kKvDiskPfMaxRows * kKvDiskPfHistBins]
-    int32_t* pf_ctl = nullptr;             ///< device [kKvDiskPfMaxRows + 8]
-    const volatile int64_t* flushed_blocks = nullptr;   ///< mapped host [1], blocks flushed to disk for this layer
+    int8_t* idx_q8p_codes = nullptr;       ///< device [max_blocks * idx_dim], contiguous for this layer (solo only)
+    uint16_t* idx_q8p_scales = nullptr;    ///< device [max_blocks], FP16 per-block absmax/127 scale (solo only)
+    int32_t* idx_q8p_synced = nullptr;     ///< device [1], blocks quantized so far for this layer (solo only)
+    uint32_t* pf_hist = nullptr;           ///< device [max_rows * kKvDiskPfHistBins]
+    int32_t* pf_ctl = nullptr;             ///< device [(solo: max_rows + 8) or (batch: 4 * max_rows + 8)]
+    const volatile int64_t* flushed_blocks = nullptr;   ///< mapped host [1] (solo) or [n_slots * n_qsa_layers] (batch)
     int64_t max_blocks = 0;
     int64_t pf_cap = 0;
     int idx_dim = 0;
     int layer = -1;
+    int n_qsa_layers = 0;                  ///< QSA layers per conversation slot (stride in flushed_blocks for batch)
+    int max_rows = kKvDiskPfMaxRows;       ///< row capacity of pf_hist / pf_ctl
 };
 
 /// Quantizes pooled FP32 indexer keys `[b0, b1)` of one QSA layer into the compact per-block INT8 prefetch cache
@@ -53,5 +61,13 @@ void kv_disk_idx_q8p_rewind(const KvDiskPrefetchDev& pf, int32_t limit, void* st
 void kv_disk_prefetch_select(const int32_t* page_table, const float* q_idx, const int32_t* steps, int64_t n_q,
                              const QsaShapes& s, const KvDiskPrefetchDev& pf, uint8_t* pf_scores, void* stream,
                              int pf_k = kKvDiskPrefetchTopK);
+
+/// Multi-slot lossless async disk prefetch selector (CUDA-graph capturable, zero extra static index VRAM):
+/// scans each active segment's elastic `idx_pooled` keys via BF16 Tensor Core MMA over flushed blocks, computes per-row
+/// histogram thresholds, collects fair-capped `(owner, block)` misses with `page_table[b] == -1`, and rings the
+/// multi-owner prefetch doorbell.
+void kv_disk_prefetch_select_seg(const QsaSegTable& seg_tab, const float* q_idx, const int32_t* steps, int64_t n_q,
+                                 const QsaShapes& s, const KvDiskPrefetchDev& pf, uint8_t* pf_scores, void* stream,
+                                 int pf_k = kKvDiskPrefetchTopK);
 
 }  // namespace basalt::kernels

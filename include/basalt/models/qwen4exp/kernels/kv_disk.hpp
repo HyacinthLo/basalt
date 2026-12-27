@@ -63,7 +63,9 @@ struct KvDiskDoorbell {
     uint64_t pf_gpu_seq;
     volatile uint32_t pf_layer;
     volatile uint32_t pf_count;
-    uint64_t pad3_[6];
+    volatile uint32_t pf_multi_owner;
+    uint32_t pad3a_;
+    uint64_t pad3_[5];
     volatile uint64_t pf_req_seq;
     uint64_t pad4_[7];
 };
@@ -99,20 +101,20 @@ inline KvDiskBytes kv_disk_bytes(const QsaShapes& s, int n_layers, int64_t max_b
                                      ? (uint64_t) s.n_head_kv * (uint64_t) s.page_size * (uint64_t) (s.head_dim / KV_Q8_GROUP)
                                      : 0;
     const uint64_t half_scale_bytes = scale_elems * 2;   // FP16 scales, K and V (int8 only)
-    const bool pf_on = n_slots <= 1;
-    const uint64_t pf_cap =
-        pf_on ? (uint64_t) (staging_blocks < kKvDiskMaxPrefetchBlocks ? staging_blocks : kKvDiskMaxPrefetchBlocks) : 0ull;
-    const uint64_t q8p_vram = (pf_on && s.idx_dim > 0)
+    const bool multi = n_slots > 1;
+    const int64_t pf_limit = multi ? kKvDiskMaxBatchPrefetchBlocks : kKvDiskMaxPrefetchBlocks;
+    const uint64_t pf_cap = (uint64_t) (staging_blocks < pf_limit ? staging_blocks : pf_limit);
+    const uint64_t pf_owner_pin = multi ? pf_cap * sizeof(int32_t) : 0ull;
+    const uint64_t q8p_vram = (!multi && s.idx_dim > 0)
                                   ? (uint64_t) n_layers * (uint64_t) max_blocks * ((uint64_t) s.idx_dim + sizeof(uint16_t)) +
                                         (uint64_t) n_layers * sizeof(int32_t)
                                   : 0ull;
-    const uint64_t pf_vram = pf_on
-                                 ? (uint64_t) kKvDiskPfMaxRows * (uint64_t) kKvDiskPfHistBins * sizeof(uint32_t) +
-                                       (uint64_t) (kKvDiskPfMaxRows + 8) * sizeof(int32_t)
-                                 : 0ull;
+    const uint64_t pf_rows = (uint64_t) (multi ? kKvDiskPfMaxBatchRows : kKvDiskPfMaxRows);
+    const uint64_t pf_ctl_ints = multi ? (4ull * pf_rows + 8ull) : (pf_rows + 8ull);
+    const uint64_t pf_vram = pf_rows * (uint64_t) kKvDiskPfHistBins * sizeof(uint32_t) + pf_ctl_ints * sizeof(int32_t);
     KvDiskBytes b;
     b.pinned = sizeof(KvDiskDoorbell) + (uint64_t) staging_blocks * 2 * sizeof(int32_t) + owner_idx +
-               pf_cap * sizeof(int32_t) +
+               pf_cap * sizeof(int32_t) + pf_owner_pin +
                (uint64_t) staging_blocks * page_bytes +
                (uint64_t) staging_blocks * 2 * half_scale_bytes + streams * sizeof(int64_t);
     b.pageable = streams * (uint64_t) max_blocks * 2 * half_scale_bytes +               // per-(slot,layer) scale tables
@@ -248,7 +250,10 @@ public:
     /// Returns device prefetch descriptor for `layer` (valid when single-slot prefetch is enabled and `idx_dim > 0`).
     KvDiskPrefetchDev prefetch_dev(int layer) const;
 
-    /// True when single-slot R[L-1.5] async NVMe prefetch buffers are active (`n_slots == 1`).
+    /// Returns device prefetch descriptor for multi-slot batch prefetch on QSA layer ordinal `qsa_layer`.
+    KvDiskPrefetchDev prefetch_dev_batch(int qsa_layer) const;
+
+    /// True when R[L-1.5] async NVMe prefetch buffers are active (both solo and multi-slot modes).
     bool prefetch_enabled() const { return pf_cap_ > 0; }
 
     /// Blocks until the I/O worker finishes reaping any in-flight async prefetch CQEs (called outside decode windows).
@@ -304,12 +309,13 @@ private:
     // Async prefetch host state and helpers (implemented in kv_disk_prefetch.cpp, worker-thread exclusive).
     struct PrefetchFlight {
         int active_layer = -1;
+        bool active_multi_owner = false;
         uint32_t gen = 0;
         uint32_t count = 0;
         uint32_t runs_total = 0;
         uint32_t runs_submitted = 0;
         uint32_t runs_completed = 0;
-        std::vector<int32_t> blocks;       ///< sorted unique block IDs [0..count)
+        std::vector<uint64_t> keys;        ///< sorted unique ((uint64_t) stream_id << 32) | blk [0..count)
         std::vector<uint64_t> runs;        ///< packed (start << 32) | len
         std::vector<uint32_t> blk_to_run;  ///< block index -> run index
         std::vector<uint8_t> run_state;    ///< 0=pending, 1=ok, 2=failed
@@ -322,10 +328,10 @@ private:
     bool init_prefetch(std::string& err);
     void release_prefetch();
     void reset_prefetch_device(int layer, int32_t limit);
-    void handle_prefetch_request(uint32_t layer, uint32_t count);
+    void handle_prefetch_request(uint32_t layer, uint32_t count, bool multi_owner);
     void pump_prefetch_cqes(bool block_all);
     bool pf_has_inflight() const { return pf_.runs_completed < pf_.runs_submitted; }
-    void resolve_with_prefetch(uint32_t layer, uint32_t count);
+    void resolve_with_prefetch(uint32_t layer, uint32_t count, bool multi_owner);
 
     basalt::platform::DirectFile file_;
     std::string file_path_;
@@ -364,8 +370,11 @@ private:
     int32_t* d_ring_slots_ = nullptr;
     KvDiskDevCtl* d_dev_ctl_ = nullptr;
 
-    // Async prefetch buffers (pinned block list, pageable aligned read buffer, device INT8 key cache + histogram).
+    // Async prefetch buffers (pinned block/owner list, pageable aligned read buffer, device key cache + histogram).
     int64_t pf_cap_ = 0;
+    int pf_max_rows_ = 0;
+    int32_t* h_pf_owners_ = nullptr;
+    int32_t* d_pf_owners_ = nullptr;
     int32_t* h_pf_blocks_ = nullptr;
     int32_t* d_pf_blocks_ = nullptr;
     uint8_t* h_pf_codes_ = nullptr;

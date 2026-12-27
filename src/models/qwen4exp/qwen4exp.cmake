@@ -42,6 +42,7 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/kv_disk_stage.cpp
   src/models/qwen4exp/kernels/kv_disk_prefetch.cpp
   src/models/qwen4exp/kernels/kv_disk_prefetch.cu
+  src/models/qwen4exp/kernels/kv_disk_prefetch_seg.cu
   src/models/qwen4exp/kernels/kv_q4.cu
   src/models/qwen4exp/kernels/fused_gr.cu
   src/models/qwen4exp/kernels/qsa_decode_attn.cu

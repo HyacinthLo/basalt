@@ -7,6 +7,7 @@
 #include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_stream_shared.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
@@ -549,9 +550,12 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         return false;
     adapt(v.layer(), {{Proj::O, m.bo, N}}, m.attn_h);
     // Warm-seed the streamed layer's resident VRAM pool from the current stage pool on the prompt's final chunk so decode
-    // starts with hot blocks already resident instead of hitting a cold-start NVMe/PCIe miss wave (private pools only).
-    if (staged && !st.kv_hybrid && c0 + T == run.n && st.map.ctl != nullptr && st.shared_map.ctl == nullptr &&
-        st.map.n_slots >= basalt::kernels::kKvStreamMinSlots && m.sel_scores != nullptr) {
+    // starts with hot blocks already resident instead of hitting a cold-start NVMe/PCIe miss wave.
+    const bool ws_shared = st.shared_map.ctl != nullptr && st.shared_owner >= 0 &&
+                           st.shared_map.n_slots >= basalt::kernels::kKvStreamMinSlots;
+    const bool ws_private = !ws_shared && st.map.ctl != nullptr && st.shared_map.ctl == nullptr &&
+                            st.map.n_slots >= basalt::kernels::kKvStreamMinSlots;
+    if (staged && !st.kv_hybrid && c0 + T == run.n && (ws_shared || ws_private) && m.sel_scores != nullptr) {
         const int64_t total_blocks = (p0 + T + s.page_size - 1) / s.page_size;
         const bool stage_full = !sparse_history && !disk_selected;
         // Under sparse history with unaligned p0, the boundary block p0 / page_size only receives its historical
@@ -559,10 +563,16 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         const int64_t skip_block = (sparse_history && (p0 % s.page_size) != 0) ? (p0 / s.page_size) : -1;
         const int64_t b_append_lo = skip_block >= 0 ? (skip_block + 1) : (p0 / s.page_size);
         const uint64_t scratch_bytes = (uint64_t) m.sel_batch * (uint64_t) m.max_blocks * sizeof(float);
-        if (!basalt::kernels::kv_stream_warm_seed(st.map, core::qsa_attn_pools(st), stage_pool, core::qsa_kv_format(st),
-                                                  m.sel_ids, m.steps_dev, T, m.cap, b_append_lo, total_blocks,
-                                                  skip_block, stage_full, s, reinterpret_cast<uint32_t*>(m.sel_scores),
-                                                  scratch_bytes, m.cs)) {
+        const bool ws_ok =
+            ws_shared ? basalt::kernels::kv_stream_warm_seed_shared(
+                            st.shared_map, st.shared_owner, core::qsa_attn_pools(st), stage_pool,
+                            core::qsa_kv_format(st), m.sel_ids, m.steps_dev, T, m.cap, b_append_lo, total_blocks,
+                            skip_block, stage_full, s, reinterpret_cast<uint32_t*>(m.sel_scores), scratch_bytes, m.cs)
+                      : basalt::kernels::kv_stream_warm_seed(
+                            st.map, core::qsa_attn_pools(st), stage_pool, core::qsa_kv_format(st), m.sel_ids,
+                            m.steps_dev, T, m.cap, b_append_lo, total_blocks, skip_block, stage_full, s,
+                            reinterpret_cast<uint32_t*>(m.sel_scores), scratch_bytes, m.cs);
+        if (!ws_ok) {
             err = "prefill: warm-seeding streamed KV pool";
             return false;
         }

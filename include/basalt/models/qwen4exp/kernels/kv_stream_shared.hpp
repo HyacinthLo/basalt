@@ -80,6 +80,16 @@ void kv_stream_resolve_shared_disk_seg(const KvSharedMap& m, const QsaSegTable& 
                                        int qsa_layer, const int32_t* ids, const int32_t* steps, int64_t cap,
                                        const QsaShapes& s, void* stream);
 
+/// Prefill-to-decode warm-seeding for conversation `owner` inside a shared cross-slot VRAM pool.
+/// Claims up to a fair-share hot budget (`max(513, ceil(n_slots / n_owners))`, `ref = 1`) from `owner`'s trailing
+/// prompt selections without wiping peer slots' hot pages, and backfills only currently empty physical slots with
+/// unreferenced (`ref = 0`) filler when `stage_full` is true. Copies directly D2D from prefill's `stage` pool.
+bool kv_stream_warm_seed_shared(const KvSharedMap& m, int32_t owner, const QsaAttnPools& slots,
+                                const KvHostPools& stage, int fmt, const int32_t* ids, const int32_t* steps,
+                                int64_t n_rows, int64_t cap, int64_t b_append_lo, int64_t total_blocks,
+                                int64_t skip_block, bool stage_full, const QsaShapes& s, uint32_t* scratch,
+                                uint64_t scratch_bytes, void* stream);
+
 /// Synchronous read of the shared map's hit/miss/overflow counters.
 KvStreamCounters kv_shared_counters(const KvSharedMap& m);
 

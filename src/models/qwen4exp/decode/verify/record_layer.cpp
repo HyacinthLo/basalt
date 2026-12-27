@@ -359,20 +359,28 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         }
     }
     if (g.dense()) return dense_ffn(l, v);   // the feed-forward is a gated MLP: no router, experts or side branch
-    // Lossless R[L-1.5] async NVMe prefetch for multi-query verify windows (--kv-disk, n in [2, 8]): runs on qs_[2]
-    // beside MoE(L-2) using layer L's frozen hc_attn + indexer.q_proj + INT8 Tensor Core scan over flushed blocks,
-    // joining before GDN(L-1) so NVMe reads overlap across the full GDN(L-1) + MoE(L-1) + QSA(L) prelude window.
+    // Lossless R[L-1.5] async NVMe prefetch for solo and multi-slot --kv-disk verify windows: runs on qs_[2]
+    // beside MoE(L-2) using layer L's frozen hc_attn + indexer.q_proj + Tensor Core scan over flushed blocks,
+    // joining before GDN(L-1) so NVMe reads overlap across GDN(L-1) + MoE(L-1) + QSA(L) prelude.
     // Layer L still performs exact FP32 selection and CLOCK resolution, so outputs stay bit-for-bit identical.
-    if (!v_.batch_rec_ && !v_.prof_on_ && dec_hc && ss.kv_disk != nullptr && n >= 2 && n <= kKvDiskPfMaxRows &&
+    const bool pf_solo = !v_.batch_rec_ && n >= 2 && n <= kKvDiskPfMaxRows;
+    const bool pf_batch = v_.batch_rec_ && v_.batch_shared_ && v_.batch_disk_ && n >= 2 &&
+                          n <= kKvDiskPfMaxBatchRows && v_.d_qsegs_ != nullptr && v_.d_qrows_ != nullptr;
+    if ((pf_solo || pf_batch) && !v_.prof_on_ && dec_hc && ss.kv_disk != nullptr &&
         s.idx_dim == 128 && s.idx_n_head == 4 && v_.qs_[2] != nullptr && v_.head_mixed_ != nullptr &&
         v_.scores_ != nullptr && !is_qsa_layer(g, l) && l + 2 < v_.le_ && is_qsa_layer(g, l + 2) && !steered(l) &&
         !steered(l + 1)) {
         const int64_t nl = l + 2;
         const int64_t nqi = qsa_idx[(size_t) nl];
         const QsaState& nst = ss.qsa_states[nqi];
-        if (nst.kv_mode == 1 && nst.kv_disk != nullptr && nst.kv_disk->prefetch_enabled() && nst.kv_disk_layer >= 0 &&
-            nst.page_table != nullptr && nst.idx_pooled != nullptr && nst.map.n_blocks > nst.map.n_slots &&
-            nst.kv_disk->max_blocks() <= v_.max_blocks_) {
+        const bool nst_ok = nst.kv_mode == 1 && nst.kv_disk != nullptr && nst.kv_disk->prefetch_enabled() &&
+                            nst.kv_disk->max_blocks() <= v_.max_blocks_ &&
+                            (pf_batch ? (nqi < (int64_t) v_.d_qslots_.size() && v_.d_qslots_[(size_t) nqi] != nullptr &&
+                                         nqi < (int64_t) v_.shared_maps_.size() &&
+                                         v_.shared_maps_[(size_t) nqi].ctl != nullptr)
+                                      : (nst.kv_disk_layer >= 0 && nst.page_table != nullptr &&
+                                         nst.idx_pooled != nullptr && nst.map.n_blocks > nst.map.n_slots));
+        if (nst_ok) {
             const LayerView nv(wt, nl);
             const WeightRef *nwn = nv.get("hc_attn_norm.weight"), *nwd = nv.get("hc_attn_down.weight"),
                             *nwu = nv.get("hc_attn_up.weight"), *nwiq = nv.get("indexer.q_proj.weight"),
@@ -418,9 +426,18 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                 }
                 {
                     PdlScope ppf2(false);
-                    kv_disk_prefetch_select(nst.page_table, v_.qidx_, v_.step_, n, s,
-                                            nst.kv_disk->prefetch_dev(nst.kv_disk_layer),
-                                            reinterpret_cast<uint8_t*>(v_.scores_), pfs);
+                    if (pf_batch) {
+                        const int local_nqi = (int) (nqi - v_.ss_->qsa_ord0);
+                        const QsaSegTable nseg_tab{v_.d_qslots_[(size_t) nqi], v_.d_qrows_, v_.d_qsegs_, (int) n,
+                                                   (int) n};
+                        kv_disk_prefetch_select_seg(nseg_tab, v_.qidx_, v_.step_, n, s,
+                                                    nst.kv_disk->prefetch_dev_batch(local_nqi),
+                                                    reinterpret_cast<uint8_t*>(v_.scores_), pfs);
+                    } else {
+                        kv_disk_prefetch_select(nst.page_table, v_.qidx_, v_.step_, n, s,
+                                                nst.kv_disk->prefetch_dev(nst.kv_disk_layer),
+                                                reinterpret_cast<uint8_t*>(v_.scores_), pfs);
+                    }
                     cudaEventRecord(v_.qev_[3], pfs);
                 }
                 pf_open = true;

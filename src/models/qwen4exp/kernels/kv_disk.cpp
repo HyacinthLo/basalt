@@ -226,7 +226,7 @@ bool KvDiskBacking::init(const std::string& dir, int n_layers, int64_t max_block
         return false;
     }
 
-    if (n_slots_ == 1 && !init_prefetch(err)) {
+    if (!init_prefetch(err)) {
         cleanup_on_fail();
         return false;
     }
@@ -501,6 +501,7 @@ void KvDiskBacking::reset_state() {
         h_doorbell_->failed = 0;
         h_doorbell_->multi_owner = 0;
         h_doorbell_->pf_count = 0;
+        h_doorbell_->pf_multi_owner = 0;
     }
     for (int l = 0; l < (int) layers_.size(); ++l) publish_flushed(l, 0);
     reset_prefetch_device(-1, 0);
@@ -634,7 +635,9 @@ void KvDiskBacking::worker_loop() {
             const uint32_t count = h_doorbell_->miss_count;
             const bool multi_owner = h_doorbell_->multi_owner != 0;
             const uint64_t pf_req = h_doorbell_->pf_req_seq;
-            if (pf_req != handled_pf_seq && !multi_owner && h_doorbell_->pf_layer == layer) handled_pf_seq = pf_req;
+            if (pf_req != handled_pf_seq && (h_doorbell_->pf_multi_owner != 0) == multi_owner &&
+                h_doorbell_->pf_layer == layer)
+                handled_pf_seq = pf_req;
             handle_read_batch(layer, count, multi_owner);
             handled_seq = req;
             std::atomic_thread_fence(std::memory_order_release);
@@ -649,8 +652,9 @@ void KvDiskBacking::worker_loop() {
             std::atomic_thread_fence(std::memory_order_acquire);
             const uint32_t pf_layer = h_doorbell_->pf_layer;
             const uint32_t pf_count = h_doorbell_->pf_count;
+            const bool pf_multi = h_doorbell_->pf_multi_owner != 0;
             handled_pf_seq = pf_req;
-            if (prefetch_enabled()) handle_prefetch_request(pf_layer, pf_count);
+            if (prefetch_enabled()) handle_prefetch_request(pf_layer, pf_count, pf_multi);
             idle_since = std::chrono::steady_clock::now();
             yield_at = idle_since + kYieldEvery;
             continue;
@@ -700,8 +704,8 @@ void KvDiskBacking::worker_loop() {
 }
 
 void KvDiskBacking::handle_read_batch(uint32_t layer, uint32_t count, bool multi_owner) {
-    if (!multi_owner && prefetch_enabled()) {
-        resolve_with_prefetch(layer, count);
+    if (prefetch_enabled()) {
+        resolve_with_prefetch(layer, count, multi_owner);
         return;
     }
     if (error_latched_.load(std::memory_order_acquire)) {

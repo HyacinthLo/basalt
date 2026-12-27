@@ -490,6 +490,7 @@ __device__ void collect_stage(const KvDiskPrefetchDev& pf, const int32_t* __rest
         pf.doorbell->pf_gpu_seq = seq;
         pf.doorbell->pf_layer = static_cast<uint32_t>(pf.layer);
         pf.doorbell->pf_count = static_cast<uint32_t>(cnt);
+        pf.doorbell->pf_multi_owner = 0u;
         __threadfence_system();
         pf.doorbell->pf_req_seq = seq;
         __threadfence_system();

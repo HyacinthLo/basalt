@@ -4,6 +4,7 @@
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_stream_shared.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "kv_disk_test_util.hpp"
 
@@ -439,6 +440,224 @@ int test_e2e_disk_parity(cudaStream_t st, const std::string& dir, int fmt) {
     return bad;
 }
 
+// Multi-slot shared pool warm-seed: sequential warm-seeds across 4 owners preserve every owner's fair-share hot set
+// (ref=1) while evicting empty/filler (ref=0) first, maintain strict bijection, and cut multi-slot disk reads > 50%.
+int test_shared_warm_seed_multislot(cudaStream_t st, const std::string& dir, int fmt) {
+    k::wait_abort_clear();
+    int bad = 0;
+    const k::QsaShapes s = k::qsa_real_shapes();
+    constexpr int n_owners = 4;
+    const int64_t n_blocks = 2048;
+    const int64_t n_slots = 2048;   // fair-share hot_cap = 513 per owner
+    const int64_t ring_blocks = 256;
+    const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s);
+
+    const size_t blk_bytes = (size_t) (s.n_head_kv * s.page_size * s.head_dim * (fmt == k::kKvF16 ? 2 : 1));
+    const size_t blk_sc_bytes =
+        fmt == k::kKvInt8 ? (size_t) (s.n_head_kv * s.page_size * (s.head_dim / k::KV_Q8_GROUP) * 2) : 0;
+
+    kvtest::Pools stages[n_owners], slots_cold, slots_warm, rings_cold[n_owners], rings_warm[n_owners];
+    slots_cold.alloc(n_slots, s, false, 0, fmt);
+    slots_warm.alloc(n_slots, s, false, 0, fmt);
+    std::vector<uint8_t> hk[n_owners], hv[n_owners], hks[n_owners], hvs[n_owners];
+    std::mt19937 rng(fmt == k::kKvInt8 ? 9101u : 9202u);
+
+    k::KvDiskBacking d_cold, d_warm;
+    std::string err;
+    if (!d_cold.init(dir, 1, n_blocks, s, err, ring_blocks, 4096, fmt, n_owners) ||
+        !d_warm.init(dir, 1, n_blocks, s, err, ring_blocks, 4096, fmt, n_owners)) {
+        std::fprintf(stderr, "shared ws init failed: %s\n", err.c_str());
+        return 1;
+    }
+    for (int o = 0; o < n_owners; ++o) {
+        stages[o].alloc(n_blocks, s, false, 0, fmt);
+        rings_cold[o].alloc(ring_blocks, s, true, ring_blocks, fmt);
+        rings_warm[o].alloc(ring_blocks, s, true, ring_blocks, fmt);
+        hk[o].resize((size_t) n_blocks * blk_bytes);
+        hv[o].resize((size_t) n_blocks * blk_bytes);
+        for (size_t i = 0; i < hk[o].size(); ++i) {
+            hk[o][i] = (uint8_t) ((rng() + (uint32_t) o * 37u) & 0xFFu);
+            hv[o][i] = (uint8_t) ((rng() + (uint32_t) o * 53u) & 0xFFu);
+        }
+        ck(cudaMemcpy(stages[o].k_bytes(), hk[o].data(), hk[o].size(), cudaMemcpyHostToDevice), "up sk");
+        ck(cudaMemcpy(stages[o].v_bytes(), hv[o].data(), hv[o].size(), cudaMemcpyHostToDevice), "up sv");
+        if (blk_sc_bytes > 0) {
+            hks[o].resize((size_t) n_blocks * blk_sc_bytes);
+            hvs[o].resize((size_t) n_blocks * blk_sc_bytes);
+            for (size_t i = 0; i < hks[o].size(); ++i) {
+                hks[o][i] = (uint8_t) ((rng() % 200) + 1);
+                hvs[o][i] = (uint8_t) ((rng() % 200) + 1);
+            }
+            ck(cudaMemcpy(stages[o].dev.k_scale, hks[o].data(), hks[o].size(), cudaMemcpyHostToDevice), "up sks");
+            ck(cudaMemcpy(stages[o].dev.v_scale, hvs[o].data(), hvs[o].size(), cudaMemcpyHostToDevice), "up svs");
+        }
+        if (!rings_cold[o].register_layer(d_cold, o, err) || !rings_warm[o].register_layer(d_warm, o, err) ||
+            !d_cold.flush_from_stage(o, stages[o].attn(nullptr), 0, n_blocks, st, err) ||
+            !d_warm.flush_from_stage(o, stages[o].attn(nullptr), 0, n_blocks, st, err)) {
+            std::fprintf(stderr, "shared ws reg/flush failed: %s\n", err.c_str());
+            return 1;
+        }
+    }
+
+    auto alloc_shared = [&](std::vector<int32_t*>& pts) {
+        k::KvSharedMap m{};
+        m.page_tables = dalloc<int32_t*>(n_owners);
+        m.slot_owner = dalloc<int32_t>((size_t) n_slots);
+        m.slot_block = dalloc<int32_t>((size_t) n_slots);
+        m.slot_stamp = dalloc<int32_t>((size_t) n_slots);
+        m.slot_ref = dalloc<int32_t>((size_t) n_slots);
+        m.ctl = dalloc<int32_t>(k::kKvCtlInts);
+        m.miss_owner = dalloc<int32_t>((size_t) n_slots);
+        m.miss_block = dalloc<int32_t>((size_t) n_slots);
+        m.miss_slot = dalloc<int32_t>((size_t) n_slots);
+        m.n_blocks = n_blocks;
+        m.n_slots = n_slots;
+        m.n_owners = n_owners;
+        pts.resize(n_owners);
+        for (int o = 0; o < n_owners; ++o) {
+            pts[o] = dalloc<int32_t>((size_t) n_blocks);
+            if (!k::kv_shared_bind_owner(m, o, pts[o], st)) std::exit(1);
+        }
+        if (!k::kv_shared_reset_all(m, st)) std::exit(1);
+        return m;
+    };
+    std::vector<int32_t*> pts_cold, pts_warm;
+    k::KvSharedMap m_cold = alloc_shared(pts_cold);
+    k::KvSharedMap m_warm = alloc_shared(pts_warm);
+
+    // Sequentially warm-seed owners 0..3 with 300 distinct hot blocks each (total 1200 < 2048).
+    std::vector<int32_t> h_ids((size_t) (16 * cap), 0);
+    std::vector<int32_t> h_steps((size_t) (16 * k::kStepCount), 0);
+    int32_t* d_ids = dalloc<int32_t>((size_t) (16 * cap));
+    int32_t* d_steps = dalloc<int32_t>((size_t) (16 * k::kStepCount));
+    uint32_t* d_scratch = dalloc<uint32_t>((size_t) n_blocks);
+    for (int o = 0; o < n_owners; ++o) {
+        for (int t = 0; t < 16; ++t) {
+            int pos = 0;
+            for (int b = 0; b < 300; ++b)
+                for (int c = 0; c < s.page_size && pos < (int) cap; ++c)
+                    h_ids[(size_t) (t * cap) + (size_t) pos++] = (b * 5 + o) * (int) s.page_size + c;
+            h_steps[(size_t) (t * k::kStepCount) + k::kStepWidth] = pos;
+        }
+        ck(cudaMemcpy(d_ids, h_ids.data(), h_ids.size() * 4, cudaMemcpyHostToDevice), "up sh ids");
+        ck(cudaMemcpy(d_steps, h_steps.data(), h_steps.size() * 4, cudaMemcpyHostToDevice), "up sh steps");
+        if (!k::kv_stream_warm_seed_shared(m_warm, o, slots_warm.attn(pts_warm[o]), stages[o].dev, fmt, d_ids, d_steps,
+                                           16, cap, 1984, n_blocks, -1, true, s, d_scratch, (size_t) n_blocks * 4, st))
+            ++bad;
+    }
+    ck(cudaStreamSynchronize(st), "ws shared sync");
+
+    // Verify all 4 owners simultaneously hold >= 300 resident blocks (owner 0's hot blocks survived owners 1..3!).
+    std::vector<int32_t> so((size_t) n_slots), sb((size_t) n_slots);
+    ck(cudaMemcpy(so.data(), m_warm.slot_owner, (size_t) n_slots * 4, cudaMemcpyDeviceToHost), "dl so");
+    ck(cudaMemcpy(sb.data(), m_warm.slot_block, (size_t) n_slots * 4, cudaMemcpyDeviceToHost), "dl sb");
+    int owner_cnt[n_owners] = {};
+    bool bij_ok = true;
+    for (int o = 0; o < n_owners; ++o) {
+        std::vector<int32_t> pt((size_t) n_blocks);
+        ck(cudaMemcpy(pt.data(), pts_warm[o], (size_t) n_blocks * 4, cudaMemcpyDeviceToHost), "dl pt");
+        for (int64_t b = 0; b < n_blocks; ++b) {
+            if (pt[(size_t) b] >= 0) {
+                ++owner_cnt[o];
+                const int32_t sl = pt[(size_t) b];
+                if (sl >= n_slots || so[(size_t) sl] != o || sb[(size_t) sl] != (int32_t) b) bij_ok = false;
+            }
+        }
+    }
+    const bool fair = owner_cnt[0] >= 300 && owner_cnt[1] >= 300 && owner_cnt[2] >= 300 && owner_cnt[3] >= 300;
+
+    // Decode Window 1 across all 4 slots (1 query per slot: 300 warm blocks + 40 cold blocks each = 1360 total).
+    std::vector<int32_t> d_h_ids((size_t) (n_owners * cap), 0);
+    std::vector<int32_t> d_h_steps((size_t) (n_owners * k::kStepCount), 0);
+    std::vector<k::QsaSeg> h_segs(n_owners);
+    std::vector<k::QsaSegSlot> h_slots_cold(n_owners), h_slots_warm(n_owners);
+    for (int o = 0; o < n_owners; ++o) {
+        std::set<int32_t> blks;
+        for (int b = 0; b < 300; ++b) blks.insert(b * 5 + o);
+        for (int j = 0; j < 40; ++j) blks.insert(1600 + o * 40 + j);
+        int pos = 0;
+        for (int32_t b : blks)
+            for (int c = 0; c < s.page_size && pos < (int) cap; ++c)
+                d_h_ids[(size_t) (o * cap) + (size_t) pos++] = b * (int) s.page_size + c;
+        d_h_steps[(size_t) (o * k::kStepCount) + k::kStepWidth] = pos;
+        h_segs[o] = k::QsaSeg{o, o, 1, 0};
+        auto fill_slot = [&](k::QsaSegSlot& sl, kvtest::Pools& pool, kvtest::Pools& ring, int32_t* pt) {
+            sl = k::QsaSegSlot{};
+            sl.k_pool = pool.dev.k_pool; sl.v_pool = pool.dev.v_pool;
+            sl.k_q = pool.dev.k_q; sl.v_q = pool.dev.v_q;
+            sl.k_scale = pool.dev.k_scale; sl.v_scale = pool.dev.v_scale;
+            sl.page_table = pt; sl.host = ring.dev;
+        };
+        fill_slot(h_slots_cold[o], slots_cold, rings_cold[o], pts_cold[o]);
+        fill_slot(h_slots_warm[o], slots_warm, rings_warm[o], pts_warm[o]);
+    }
+    ck(cudaMemcpy(d_ids, d_h_ids.data(), d_h_ids.size() * 4, cudaMemcpyHostToDevice), "up d ids");
+    ck(cudaMemcpy(d_steps, d_h_steps.data(), d_h_steps.size() * 4, cudaMemcpyHostToDevice), "up d steps");
+    k::QsaSeg* d_segs = dalloc<k::QsaSeg>(n_owners);
+    k::QsaSegSlot *d_sc = dalloc<k::QsaSegSlot>(n_owners), *d_sw = dalloc<k::QsaSegSlot>(n_owners);
+    ck(cudaMemcpy(d_segs, h_segs.data(), h_segs.size() * sizeof(k::QsaSeg), cudaMemcpyHostToDevice), "up segs");
+    ck(cudaMemcpy(d_sc, h_slots_cold.data(), h_slots_cold.size() * sizeof(k::QsaSegSlot), cudaMemcpyHostToDevice), "up sc");
+    ck(cudaMemcpy(d_sw, h_slots_warm.data(), h_slots_warm.size() * sizeof(k::QsaSegSlot), cudaMemcpyHostToDevice), "up sw");
+
+    d_cold.reset_counters();
+    d_warm.reset_counters();
+    k::QsaSegTable tc{d_sc, d_segs, d_segs, n_owners, n_owners};
+    k::QsaSegTable tw{d_sw, d_segs, d_segs, n_owners, n_owners};
+    k::kv_stream_resolve_shared_disk_seg(m_cold, tc, d_cold.dev_for_batch(0), 0, d_ids, d_steps, cap, s, st);
+    k::kv_stream_resolve_shared_disk_seg(m_warm, tw, d_warm.dev_for_batch(0), 0, d_ids, d_steps, cap, s, st);
+    ck(cudaStreamSynchronize(st), "resolve shared sync");
+
+    // Byte-for-byte verification of all warm-seeded + disk-resolved resident pages.
+    ck(cudaMemcpy(so.data(), m_warm.slot_owner, (size_t) n_slots * 4, cudaMemcpyDeviceToHost), "dl so2");
+    ck(cudaMemcpy(sb.data(), m_warm.slot_block, (size_t) n_slots * 4, cudaMemcpyDeviceToHost), "dl sb2");
+    std::vector<uint8_t> wk((size_t) n_slots * blk_bytes), wv((size_t) n_slots * blk_bytes), wks, wvs;
+    ck(cudaMemcpy(wk.data(), slots_warm.k_bytes(), wk.size(), cudaMemcpyDeviceToHost), "dl wk");
+    ck(cudaMemcpy(wv.data(), slots_warm.v_bytes(), wv.size(), cudaMemcpyDeviceToHost), "dl wv");
+    if (blk_sc_bytes > 0) {
+        wks.resize((size_t) n_slots * blk_sc_bytes);
+        wvs.resize((size_t) n_slots * blk_sc_bytes);
+        ck(cudaMemcpy(wks.data(), slots_warm.dev.k_scale, wks.size(), cudaMemcpyDeviceToHost), "dl wks");
+        ck(cudaMemcpy(wvs.data(), slots_warm.dev.v_scale, wvs.size(), cudaMemcpyDeviceToHost), "dl wvs");
+    }
+    bool kv_eq = !d_warm.has_error() && k::wait_abort_code() == 0 && bij_ok && fair;
+    for (int64_t sl = 0; kv_eq && sl < n_slots; ++sl) {
+        const int o = so[(size_t) sl], b = sb[(size_t) sl];
+        if (o < 0) continue;
+        if (o >= n_owners || b < 0 || b >= n_blocks) { kv_eq = false; break; }
+        if (std::memcmp(wk.data() + (size_t) sl * blk_bytes, hk[o].data() + (size_t) b * blk_bytes, blk_bytes) != 0 ||
+            std::memcmp(wv.data() + (size_t) sl * blk_bytes, hv[o].data() + (size_t) b * blk_bytes, blk_bytes) != 0)
+            kv_eq = false;
+        if (blk_sc_bytes > 0 &&
+            (std::memcmp(wks.data() + (size_t) sl * blk_sc_bytes, hks[o].data() + (size_t) b * blk_sc_bytes, blk_sc_bytes) != 0 ||
+             std::memcmp(wvs.data() + (size_t) sl * blk_sc_bytes, hvs[o].data() + (size_t) b * blk_sc_bytes, blk_sc_bytes) != 0))
+            kv_eq = false;
+    }
+    const k::KvDiskCounters cc = d_cold.counters(), cw = d_warm.counters();
+    const bool reduced = cc.disk_reads == 1360 && cw.disk_reads <= 200;
+    std::printf("  shared warm_seed 4-slot (%s): fair=%d [%d,%d,%d,%d] kv_eq=%d cold_reads=%llu warm_reads=%llu (-%.1f%%) %s\n",
+                fmt == k::kKvInt8 ? "int8" : "fp16", (int) fair, owner_cnt[0], owner_cnt[1], owner_cnt[2], owner_cnt[3],
+                (int) kv_eq, (unsigned long long) cc.disk_reads, (unsigned long long) cw.disk_reads,
+                cc.disk_reads > 0 ? (1.0 - (double) cw.disk_reads / (double) cc.disk_reads) * 100.0 : 0.0,
+                (kv_eq && reduced) ? "ok" : "FAIL");
+    if (!kv_eq || !reduced) ++bad;
+
+    auto free_shared = [&](k::KvSharedMap& m, std::vector<int32_t*>& pts) {
+        for (int32_t* p : pts) ck(cudaFree(p), "f");
+        ck(cudaFree(m.page_tables), "f"); ck(cudaFree(m.slot_owner), "f"); ck(cudaFree(m.slot_block), "f");
+        ck(cudaFree(m.slot_stamp), "f"); ck(cudaFree(m.slot_ref), "f"); ck(cudaFree(m.ctl), "f");
+        ck(cudaFree(m.miss_owner), "f"); ck(cudaFree(m.miss_block), "f"); ck(cudaFree(m.miss_slot), "f");
+    };
+    free_shared(m_cold, pts_cold); free_shared(m_warm, pts_warm);
+    ck(cudaFree(d_ids), "f"); ck(cudaFree(d_steps), "f"); ck(cudaFree(d_scratch), "f");
+    ck(cudaFree(d_segs), "f"); ck(cudaFree(d_sc), "f"); ck(cudaFree(d_sw), "f");
+    d_cold.release(); d_warm.release();
+    slots_cold.free_all(); slots_warm.free_all();
+    for (int o = 0; o < n_owners; ++o) {
+        stages[o].free_all(); rings_cold[o].free_all(); rings_warm[o].free_all();
+    }
+    return bad;
+}
+
 void run_bench(cudaStream_t st, int iters) {
     const k::QsaShapes s = k::qsa_real_shapes();
     const int64_t n_slots = 5120;
@@ -536,6 +755,8 @@ int main(int argc, char** argv) {
     bad += test_formats_and_invariants(st);
     bad += test_e2e_disk_parity(st, dir.string(), k::kKvInt8);
     bad += test_e2e_disk_parity(st, dir.string(), k::kKvF16);
+    bad += test_shared_warm_seed_multislot(st, dir.string(), k::kKvInt8);
+    bad += test_shared_warm_seed_multislot(st, dir.string(), k::kKvF16);
     if (do_bench) run_bench(st, iters);
     ck(cudaStreamDestroy(st), "destroy");
     std::filesystem::remove_all(dir, ec);
