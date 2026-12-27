@@ -32,6 +32,16 @@ constexpr int kIdxQHeads = 4;
 constexpr int kBinShift = 19;
 constexpr int kBinBias = (0x3C800000 >> kBinShift) - 1;
 
+float cpu_bf16_rne(float x) {
+    if (!std::isfinite(x)) return 0.0f;
+    uint32_t bits = 0;
+    std::memcpy(&bits, &x, 4);
+    bits = (bits + 0x7FFFu + ((bits >> 16) & 1u)) & 0xFFFF0000u;
+    float out = 0.0f;
+    std::memcpy(&out, &bits, 4);
+    return out;
+}
+
 int cpu_pf_score_bin(float sc) {
     if (!(sc > 0.0f) || !std::isfinite(sc)) return 0;
     uint32_t bits = 0;
@@ -137,7 +147,7 @@ int test_selector_parity_and_invariance(cudaStream_t st, const std::string& dir)
         int bin_diffs = 0;
         for (int t = 0; t < 8; ++t) {
             for (int64_t b = 0; b < flushed; ++b) {
-                double sc = 0.0;
+                float sc = 0.0f;
                 if (b < synced) {
                     const uint8_t* row = host_q8_row(h_q8, q8_stride, b);
                     const int8_t* kc = reinterpret_cast<const int8_t*>(row);
@@ -145,23 +155,23 @@ int test_selector_parity_and_invariance(cudaStream_t st, const std::string& dir)
                     for (int h = 0; h < kIdxQHeads; ++h) {
                         double dot = 0.0;
                         for (int g = 0; g < 8; ++g) {
-                            const double sf = (double) __half2float(__ushort_as_half(ks[g]));
+                            const float sf = __half2float(__ushort_as_half(ks[g]));
                             for (int j = 0; j < 16; ++j)
-                                dot += ((double) kc[g * 16 + j] * sf) *
-                                       (double) h_q[((size_t) t * kIdxQHeads + h) * kIdxDim + g * 16 + j];
+                                dot += (double) cpu_bf16_rne((float) kc[g * 16 + j] * sf) *
+                                       (double) cpu_bf16_rne(h_q[((size_t) t * kIdxQHeads + h) * kIdxDim + g * 16 + j]);
                         }
-                        if (dot > 0.0) sc += dot;
+                        if (dot > 0.0) sc += (float) dot;
                     }
                 } else {
                     for (int h = 0; h < kIdxQHeads; ++h) {
                         double dot = 0.0;
                         for (int j = 0; j < kIdxDim; ++j)
-                            dot += (double) h_pooled[(size_t) b * pooled_stride + j] *
-                                   (double) h_q[((size_t) t * kIdxQHeads + h) * kIdxDim + j];
-                        if (dot > 0.0) sc += dot;
+                            dot += (double) cpu_bf16_rne(h_pooled[(size_t) b * pooled_stride + j]) *
+                                   (double) cpu_bf16_rne(h_q[((size_t) t * kIdxQHeads + h) * kIdxDim + j]);
+                        if (dot > 0.0) sc += (float) dot;
                     }
                 }
-                const int want = cpu_pf_score_bin((float) sc);
+                const int want = cpu_pf_score_bin(sc);
                 const int got = (int) h_bins8[(size_t) t * n_blocks + b];
                 if (std::abs(got - want) > 1) ++bin_diffs;
             }
@@ -203,18 +213,19 @@ int test_selector_parity_and_invariance(cudaStream_t st, const std::string& dir)
     int fp32_diffs = 0;
     for (int t = 0; t < 4; ++t) {
         for (int64_t b = 0; b < flushed; ++b) {
-            double sc = 0.0;
+            float sc = 0.0f;
             for (int h = 0; h < kIdxQHeads; ++h) {
                 double dot = 0.0;
                 for (int j = 0; j < kIdxDim; ++j)
-                    dot += (double) h_pooled[(size_t) b * pooled_stride + j] *
-                           (double) h_q[((size_t) t * kIdxQHeads + h) * kIdxDim + j];
-                if (dot > 0.0) sc += dot;
+                    dot += (double) cpu_bf16_rne(h_pooled[(size_t) b * pooled_stride + j]) *
+                           (double) cpu_bf16_rne(h_q[((size_t) t * kIdxQHeads + h) * kIdxDim + j]);
+                if (dot > 0.0) sc += (float) dot;
             }
-            if (std::abs((int) h_bins_fp32[(size_t) t * n_blocks + b] - cpu_pf_score_bin((float) sc)) > 1) ++fp32_diffs;
+            if (std::abs((int) h_bins_fp32[(size_t) t * n_blocks + b] - cpu_pf_score_bin(sc)) > 1) ++fp32_diffs;
         }
     }
-    std::printf("  null-idx_q8 FP32 fallback parity (4x6000): diffs=%d %s\n", fp32_diffs, fp32_diffs == 0 ? "ok" : "FAIL");
+    std::printf("  null-idx_q8 FP32->BF16 fallback parity (4x6000): diffs=%d %s\n", fp32_diffs,
+                fp32_diffs == 0 ? "ok" : "FAIL");
     if (fp32_diffs != 0) ++bad;
 
     std::vector<float> h_adv((size_t) 4 * kIdxQHeads * kIdxDim, 0.0f);
