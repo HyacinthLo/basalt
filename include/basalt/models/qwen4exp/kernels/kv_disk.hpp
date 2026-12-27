@@ -95,10 +95,6 @@ inline KvDiskBytes kv_disk_bytes(const QsaShapes& s, int n_layers, int64_t max_b
                                      : 0;
     const uint64_t half_scale_bytes = scale_elems * 2;   // FP16 scales, K and V (int8 only)
     const uint64_t pf_cap = (uint64_t) (staging_blocks < kKvDiskMaxPrefetchBlocks ? staging_blocks : kKvDiskMaxPrefetchBlocks);
-    const uint64_t q8p_vram = s.idx_dim > 0
-                                  ? (uint64_t) n_layers * (uint64_t) max_blocks * ((uint64_t) s.idx_dim + sizeof(uint16_t)) +
-                                        (uint64_t) n_layers * sizeof(int32_t)
-                                  : 0;
     const uint64_t pf_vram = (uint64_t) kKvDiskPfMaxRows * (uint64_t) kKvDiskPfHistBins * sizeof(uint32_t) +
                              (uint64_t) (kKvDiskPfMaxRows + 8) * sizeof(int32_t);
     KvDiskBytes b;
@@ -110,7 +106,7 @@ inline KvDiskBytes kv_disk_bytes(const QsaShapes& s, int n_layers, int64_t max_b
                  (uint64_t) kKvDiskFlushBatchBlocks * page_bytes +                      // h_flush_buf_
                  pf_cap * page_bytes;                                                   // h_pf_codes_
     b.vram = (uint64_t) staging_blocks * 2 * sizeof(int32_t) + sizeof(KvDiskDevCtl) +   // ring index buffers + dev ctl
-             q8p_vram + pf_vram;
+             pf_vram;
     return b;
 }
 
@@ -286,7 +282,6 @@ private:
     };
     bool init_prefetch(std::string& err);
     void release_prefetch();
-    void reset_prefetch_device(int layer, int32_t limit);
     void handle_prefetch_request(uint32_t layer, uint32_t count);
     void pump_prefetch_cqes(bool block_all);
     bool pf_has_inflight() const { return pf_.runs_completed < pf_.runs_submitted; }
@@ -329,9 +324,6 @@ private:
     int32_t* h_pf_blocks_ = nullptr;
     int32_t* d_pf_blocks_ = nullptr;
     uint8_t* h_pf_codes_ = nullptr;
-    int8_t* d_idx_q8p_codes_ = nullptr;
-    uint16_t* d_idx_q8p_scales_ = nullptr;
-    int32_t* d_idx_q8p_synced_ = nullptr;
     uint32_t* d_pf_hist_ = nullptr;
     int32_t* d_pf_ctl_ = nullptr;
     PrefetchFlight pf_{};

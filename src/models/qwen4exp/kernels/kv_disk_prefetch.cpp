@@ -57,30 +57,6 @@ bool KvDiskBacking::init_prefetch(std::string& err) {
     }
     actual_bytes_.pageable += pf_code_bytes;
 
-    if (shapes_.idx_dim > 0) {
-        const size_t q8_bytes = (size_t) n_layers_ * (size_t) max_blocks_ * (size_t) shapes_.idx_dim;
-        const size_t sc_bytes = (size_t) n_layers_ * (size_t) max_blocks_ * sizeof(uint16_t);
-        const size_t sy_bytes = (size_t) n_layers_ * sizeof(int32_t);
-        if (cudaMalloc(&d_idx_q8p_codes_, q8_bytes) != cudaSuccess ||
-            cudaMemset(d_idx_q8p_codes_, 0, q8_bytes) != cudaSuccess) {
-            err = "kv_disk: cudaMalloc idx_q8p_codes failed";
-            return false;
-        }
-        actual_bytes_.vram += q8_bytes;
-        if (cudaMalloc(&d_idx_q8p_scales_, sc_bytes) != cudaSuccess ||
-            cudaMemset(d_idx_q8p_scales_, 0, sc_bytes) != cudaSuccess) {
-            err = "kv_disk: cudaMalloc idx_q8p_scales failed";
-            return false;
-        }
-        actual_bytes_.vram += sc_bytes;
-        if (cudaMalloc(&d_idx_q8p_synced_, sy_bytes) != cudaSuccess ||
-            cudaMemset(d_idx_q8p_synced_, 0, sy_bytes) != cudaSuccess) {
-            err = "kv_disk: cudaMalloc idx_q8p_synced failed";
-            return false;
-        }
-        actual_bytes_.vram += sy_bytes;
-    }
-
     const size_t hist_bytes = (size_t) kKvDiskPfMaxRows * (size_t) kKvDiskPfHistBins * sizeof(uint32_t);
     const size_t ctl_bytes = (size_t) (kKvDiskPfMaxRows + 8) * sizeof(int32_t);
     if (cudaMalloc(&d_pf_hist_, hist_bytes) != cudaSuccess || cudaMemset(d_pf_hist_, 0, hist_bytes) != cudaSuccess) {
@@ -112,9 +88,6 @@ void KvDiskBacking::release_prefetch() {
         h_pf_blocks_ = nullptr;
     }
     d_pf_blocks_ = nullptr;
-    if (d_idx_q8p_codes_ != nullptr) { cudaFree(d_idx_q8p_codes_); d_idx_q8p_codes_ = nullptr; }
-    if (d_idx_q8p_scales_ != nullptr) { cudaFree(d_idx_q8p_scales_); d_idx_q8p_scales_ = nullptr; }
-    if (d_idx_q8p_synced_ != nullptr) { cudaFree(d_idx_q8p_synced_); d_idx_q8p_synced_ = nullptr; }
     if (d_pf_hist_ != nullptr) { cudaFree(d_pf_hist_); d_pf_hist_ = nullptr; }
     if (d_pf_ctl_ != nullptr) { cudaFree(d_pf_ctl_); d_pf_ctl_ = nullptr; }
     pf_ = PrefetchFlight{};
@@ -127,28 +100,12 @@ void KvDiskBacking::release_prefetch() {
     pf_cap_ = 0;
 }
 
-void KvDiskBacking::reset_prefetch_device(int layer, int32_t limit) {
-    if (d_idx_q8p_synced_ == nullptr) return;
-    if (layer < 0) {
-        if (limit <= 0 && n_layers_ > 0)
-            (void) cudaMemset(d_idx_q8p_synced_, 0, (size_t) n_layers_ * sizeof(int32_t));
-        else
-            for (int l = 0; l < n_layers_; ++l) kv_disk_idx_q8p_rewind(prefetch_dev(l), limit, nullptr);
-    } else if (layer < n_layers_) {
-        kv_disk_idx_q8p_rewind(prefetch_dev(layer), limit, nullptr);
-    }
-    // Complete the default-stream rewind before callers enqueue work on non-blocking streams.
-    (void) cudaStreamSynchronize(nullptr);
-}
-
 KvDiskPrefetchDev KvDiskBacking::prefetch_dev(int layer) const {
     KvDiskPrefetchDev d{};
-    if (layer < 0 || layer >= n_layers_ || d_idx_q8p_codes_ == nullptr) return d;
+    if (layer < 0 || layer >= n_layers_ || d_pf_blocks_ == nullptr || d_pf_hist_ == nullptr || d_pf_ctl_ == nullptr)
+        return d;
     d.doorbell = d_doorbell_;
     d.pf_blocks = d_pf_blocks_;
-    d.idx_q8p_codes = d_idx_q8p_codes_ + (int64_t) layer * max_blocks_ * shapes_.idx_dim;
-    d.idx_q8p_scales = d_idx_q8p_scales_ + (int64_t) layer * max_blocks_;
-    d.idx_q8p_synced = d_idx_q8p_synced_ + layer;
     d.pf_hist = d_pf_hist_;
     d.pf_ctl = d_pf_ctl_;
     d.flushed_blocks = d_flushed_blocks_ != nullptr ? (d_flushed_blocks_ + layer) : nullptr;

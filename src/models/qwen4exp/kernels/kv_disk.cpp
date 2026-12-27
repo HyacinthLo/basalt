@@ -726,7 +726,6 @@ bool KvDiskBacking::prepare_decode_pos(int64_t pos, int64_t page_size, bool& rew
             counters_.read_batches += 1;
         }
         publish_flushed(l, blk);
-        reset_prefetch_device(l, (int32_t) blk);
     }
     return true;
 }
@@ -750,7 +749,6 @@ void KvDiskBacking::reset_state() {
         h_doorbell_->pf_count = 0;
     }
     for (int l = 0; l < (int) layers_.size(); ++l) publish_flushed(l, 0);
-    reset_prefetch_device(-1, 0);
 }
 
 void KvDiskBacking::rewind_blocks(int layer, int64_t new_blocks) {
@@ -762,7 +760,6 @@ void KvDiskBacking::rewind_blocks(int layer, int64_t new_blocks) {
         drain_prefetch();
         const int64_t clamped = std::min(layers_[(size_t) layer].flushed_blocks, std::max<int64_t>(0, new_blocks));
         publish_flushed(layer, clamped);
-        reset_prefetch_device(layer, (int32_t) clamped);
     }
 }
 

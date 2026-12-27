@@ -418,7 +418,8 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                 }
                 {
                     PdlScope ppf2(false);
-                    kv_disk_prefetch_select(nst.page_table, v_.qidx_, v_.step_, n, s,
+                    kv_disk_prefetch_select(nst.page_table, nst.idx_pooled, nst.idx_pooled_stride, nst.idx_q8,
+                                            nst.idx_q8_stride, nst.idx_q8_synced, v_.qidx_, v_.step_, n, s,
                                             nst.kv_disk->prefetch_dev(nst.kv_disk_layer),
                                             reinterpret_cast<uint8_t*>(v_.scores_), pfs);
                     cudaEventRecord(v_.qev_[3], pfs);

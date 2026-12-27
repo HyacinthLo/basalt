@@ -282,9 +282,6 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                 st.kv_disk->rewind_blocks(st.kv_disk_layer, b0);
             else if (b0 > prev_fl) {
                 if (!st.kv_disk->flush_committed(st.kv_disk_layer, b0, err)) return false;
-                basalt::kernels::kv_disk_idx_q8p_quantize_range(
-                    st.idx_pooled, st.idx_pooled_stride, st.kv_disk->prefetch_dev(st.kv_disk_layer),
-                    prev_fl, b0, m.cs);
             }
             if (b_complete > b0) {
                 // flush the blocks this chunk completed, [b0, b_complete), from the stage
@@ -368,13 +365,6 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
             st.idx_q8_synced_h = b1;
             st.idx_q8_dev_dirty = false;
         }
-    }
-    if (st.kv_disk != nullptr && st.kv_disk_layer >= 0) {
-        const int64_t b0 = p0 / s.idx_block;
-        const int64_t b1 = (p0 + T) / s.idx_block;
-        if (b1 > b0)
-            basalt::kernels::kv_disk_idx_q8p_quantize_range(st.idx_pooled, st.idx_pooled_stride,
-                                                            st.kv_disk->prefetch_dev(st.kv_disk_layer), b0, b1, m.cs);
     }
     // A call whose last query has two_pass::kMinBlocks blocks or more takes the two-pass scores (qsa_two_pass.hpp):
     // qsa_block_topk returns the cells it returns from the 3xTF32 row.  Its scratch is m.attn, which the attention below
