@@ -212,8 +212,9 @@ __device__ void score_hist_thresh_stage(const KvDiskPrefetchDev& pf, const float
                     const float ks =
                         valid ? __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(row + 128) + sub)))
                               : 0.0f;
-#pragma unroll 1
-                    for (int t = 0; t < n_q; ++t) {
+#pragma unroll
+                    for (int t = 0; t < NQ; ++t) {
+                        if (t >= n_q) break;
                         float sc = 0.0f;
 #pragma unroll
                         for (int h = 0; h < kIdxQHeads; ++h) {
@@ -245,9 +246,11 @@ __device__ void score_hist_thresh_stage(const KvDiskPrefetchDev& pf, const float
                 }
                 __syncwarp();
                 if (full_chunk || (b_chunk + lane < q8_lim)) {
-#pragma unroll 1
-                    for (int t = 0; t < n_q; ++t)
+#pragma unroll
+                    for (int t = 0; t < NQ; ++t) {
+                        if (t >= n_q) break;
                         pf_scores[(int64_t) t * pf.max_blocks + b_chunk + lane] = s_buf[t][warp][lane];
+                    }
                 }
             }
         }
@@ -266,8 +269,9 @@ __device__ void score_hist_thresh_stage(const KvDiskPrefetchDev& pf, const float
                     const float4* kp = valid ? reinterpret_cast<const float4*>(
                                                    idx_pooled + (int64_t) b * pooled_stride + sub * 16)
                                              : nullptr;
-#pragma unroll 1
-                    for (int t = 0; t < n_q; ++t) {
+#pragma unroll
+                    for (int t = 0; t < NQ; ++t) {
+                        if (t >= n_q) break;
                         float sc = 0.0f;
 #pragma unroll 1
                         for (int h = 0; h < kIdxQHeads; ++h) {
@@ -327,7 +331,7 @@ __device__ void score_hist_thresh_stage(const KvDiskPrefetchDev& pf, const float
 }
 
 template <int NQ>
-__global__ void __launch_bounds__(kPfThreads)
+__global__ void __launch_bounds__(kPfThreads, 4)
 disk_pf_score_hist_thresh_kernel(KvDiskPrefetchDev pf, const float* __restrict__ idx_pooled, int64_t pooled_stride,
                                  const uint8_t* __restrict__ idx_q8, int64_t q8_stride,
                                  const int32_t* __restrict__ idx_q8_synced, const float* __restrict__ q_idx,
