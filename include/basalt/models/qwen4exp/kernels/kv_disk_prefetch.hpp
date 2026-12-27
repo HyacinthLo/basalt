@@ -37,10 +37,10 @@ struct KvDiskPrefetchDev {
     int layer = -1;
 };
 
-/// Runs the lossless async disk prefetch selector for one QSA layer in two launches: (1) 8-lane-per-block INT8-g16
-/// DP4A scan over `idx_q8` (plus inline FP32 `idx_pooled` scan for unsynced tail blocks or when `idx_q8` is null)
-/// with fused last-CTA threshold selection, and (2) warp-aggregated miss collection + doorbell ring.
-/// `pf_scores` is device scratch of at least `n_q * pf.max_blocks` bytes (reusing the verifier's `scores_`).
+/// Runs the lossless async disk prefetch selector for one QSA layer in two launches: (1) BF16 Tensor Core MMA scan
+/// over dequantized `idx_q8` (160 B/block INT8-g16, plus inline FP32 `idx_pooled` scan for unsynced tail blocks or
+/// short < 64K contexts where `idx_q8` is null) with fused last-CTA threshold selection, and (2) warp-aggregated miss
+/// collection + doorbell ring.  `pf_scores` is device scratch of at least `n_q * pf.max_blocks` bytes (reusing `scores_`).
 void kv_disk_prefetch_select(const int32_t* page_table, const float* idx_pooled, int64_t pooled_stride,
                              const uint8_t* idx_q8, int64_t q8_stride, const int32_t* idx_q8_synced,
                              const float* q_idx, const int32_t* steps, int64_t n_q, const QsaShapes& s,

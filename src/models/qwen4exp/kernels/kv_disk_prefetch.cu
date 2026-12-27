@@ -1,13 +1,15 @@
-// src/models/qwen4exp/kernels/kv_disk_prefetch.cu - elastic INT8-g16 / FP32 async disk prefetch selector kernels.
+// src/models/qwen4exp/kernels/kv_disk_prefetch.cu - elastic INT8-g16 -> BF16 Tensor Core async disk prefetch kernels.
 //
-// Scans QsaState's elastic COW 160-byte INT8-g16 index companion `idx_q8` directly via 8-lane-per-block coalesced
-// DP4A (zero duplicate static VRAM allocation or redundant quantization), falling back inline to FP32 `idx_pooled`
-// for unsynced tail blocks or short contexts (< 64K) where `idx_q8` is unallocated.
+// Scans QsaState's elastic COW 160-byte INT8-g16 index companion `idx_q8` directly via coalesced 128-bit loads,
+// inline dequantization to BF16x2 in conflict-free shared memory, and BF16 m16n8k16 Tensor Core MMA (zero static
+// per-layer index VRAM allocation, zero duplicate quantization, zero query quantization error).  Falls back inline to
+// FP32 `idx_pooled` for unsynced decode tail blocks or short contexts (< 64K) where `idx_q8` is unallocated.
 #include "basalt/models/qwen4exp/kernels/kv_disk_prefetch.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_dec_q8.hpp"
 #include "basalt/log.hpp"
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -22,6 +24,8 @@ constexpr int kIdxDim = 128;
 constexpr int kIdxQHeads = 4;
 constexpr int kPfThreads = 256;
 constexpr int kPfWarps = kPfThreads / 32;
+constexpr int kPfKStride = 36;   // 36 uint32_t = 72 BF16 (64 dims + 4-word pad: 0-way SMEM bank conflict)
+constexpr int kPfQStride = 68;   // 68 uint32_t = 136 BF16 (128 dims + 4-word pad: 0-way SMEM bank conflict)
 constexpr int kPfCollectGrid = 64;
 // 256 monotone positive-float bins across [2^-6, 2^+10] (16 mantissa bins per power of 2 = 6.25% width):
 // bin 0 = non-positive/non-finite, bin 1 = (0, 2^-6], bin 2..254 = [2^-6, 2^+10), bin 255 = >= 2^+10.
@@ -42,12 +46,26 @@ __device__ __forceinline__ const uint8_t* pf_q8_row_ptr(const uint8_t* base, int
     return base + (b >> 6) * (stride << 6) + (b & 63) * kQsaDecQ8RowBytes;
 }
 
-__device__ __forceinline__ int32_t pack_i8x4(float a, float b, float c, float d, float inv) {
-    auto q = [inv](float x) -> uint32_t {
-        const int v = isfinite(x) ? max(-127, min(127, __float2int_rn(x * inv))) : 0;
-        return static_cast<uint32_t>(v) & 0xFFu;
-    };
-    return static_cast<int32_t>(q(a) | (q(b) << 8) | (q(c) << 16) | (q(d) << 24));
+__device__ __forceinline__ uint32_t bf2(float lo, float hi) {
+    uint32_t r;
+    asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo));
+    return r;
+}
+
+__device__ __forceinline__ uint2 deq_i8x4_bf2(int32_t packed, float ks) {
+    const uint32_t u = static_cast<uint32_t>(packed);
+    const float f0 = static_cast<float>(static_cast<int8_t>(u & 0xFFu)) * ks;
+    const float f1 = static_cast<float>(static_cast<int8_t>((u >> 8) & 0xFFu)) * ks;
+    const float f2 = static_cast<float>(static_cast<int8_t>((u >> 16) & 0xFFu)) * ks;
+    const float f3 = static_cast<float>(static_cast<int8_t>((u >> 24) & 0xFFu)) * ks;
+    return make_uint2(bf2(f0, f1), bf2(f2, f3));
+}
+
+__device__ __forceinline__ void mma_bf16_16816(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                 "{%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
 __device__ __forceinline__ uint8_t pf_score_bin(float sc) {
@@ -116,24 +134,26 @@ __device__ void thresh_stage_inline(const KvDiskPrefetchDev& pf, int lim, int n_
 }
 
 // Stage 1 (fused scan + threshold):
-//   - Fast path [0, q8_chunks * 32): 8-lane-per-block coalesced INT8-g16 DP4A directly over QsaState's elastic
-//     160 B/block `idx_q8` (100% cache-sector efficiency on codes + scales; per-group-of-16 query quantization).
-//   - Tail / short-context path [q8_chunks * 32, lim): exact 8-lane-per-block FP32 dot product over `idx_pooled`
-//     (covers the <= 63-block unsynced decode tail and short < 64K contexts where `idx_q8 == nullptr`).
-// Writes coalesced 32-byte uint8_t score bins per 32-block warp chunk and runs thresh_stage on the last CTA.
+//   - Fast path [0, q8_chunks * 32): coalesced 128-bit loads from QsaState's elastic 160 B/block INT8-g16 `idx_q8`,
+//     register dequantization to BF16x2 in conflict-free SMEM `s_k[warp][16][36]`, and BF16 m16n8k16 Tensor Core MMA
+//     against exact BF16 query heads `s_q[nt*8+g][64]` (identical arithmetic across NQ = 1, 2, 4, 8).
+//   - Tail / short-context path [q8_chunks * 32, lim): exact BF16 m16n8k16 MMA directly over FP32 `idx_pooled`
+//     (covers <= 63 unsynced decode tail blocks and short < 64K contexts where `idx_q8 == nullptr`).
 template <int NQ>
 __device__ void score_hist_thresh_stage(const KvDiskPrefetchDev& pf, const float* __restrict__ idx_pooled,
                                         int64_t pooled_stride, const uint8_t* __restrict__ idx_q8, int64_t q8_stride,
                                         const int32_t* __restrict__ idx_q8_synced, const float* __restrict__ q_idx,
                                         const int32_t* __restrict__ steps, int n_q, int pf_k,
                                         uint8_t* __restrict__ pf_scores, int cta, int n_cta) {
-    alignas(16) __shared__ int4 sq[NQ * kIdxQHeads][8];
-    __shared__ float sqs[NQ * kIdxQHeads][8];
+    constexpr int NT = (NQ + 1) / 2;
+    alignas(16) __shared__ uint32_t s_k[kPfWarps][16][kPfKStride];
+    alignas(16) __shared__ uint32_t s_q[NT * 8][kPfQStride];
     __shared__ uint32_t s_hist[NQ][kKvDiskPfHistBins];
     __shared__ uint8_t s_buf[NQ][kPfWarps][32];
     __shared__ int s_lim, s_q8_lim, s_last;
 
-    if (threadIdx.x == 0) {
+    const int tid = (int) threadIdx.x;
+    if (tid == 0) {
         const int64_t fl = pf.flushed_blocks != nullptr ? *pf.flushed_blocks : 0;
         int64_t lim64 = fl < pf.max_blocks ? fl : pf.max_blocks;
         int lim = static_cast<int>(lim64);
@@ -154,158 +174,141 @@ __device__ void score_hist_thresh_stage(const KvDiskPrefetchDev& pf, const float
     const int q8_lim = s_q8_lim;
 
     if (lim > 0) {
-        for (int i = (int) threadIdx.x; i < NQ * kKvDiskPfHistBins; i += kPfThreads)
-            (&s_hist[0][0])[i] = 0u;
+        for (int i = tid; i < NQ * kKvDiskPfHistBins; i += kPfThreads) (&s_hist[0][0])[i] = 0u;
+        for (int i = tid; i < NT * 8 * kPfQStride; i += kPfThreads) (&s_q[0][0])[i] = 0u;
         __syncthreads();
 
-        const int lane = (int) (threadIdx.x & 31);
-        const int warp = (int) (threadIdx.x >> 5);
-        const int sub = lane & 7;
-        const int grp = lane >> 3;
+        const int lane = tid & 31;
+        const int warp = tid >> 5;
+        const int grp8 = lane >> 2;    // 0..7 (block index within 8-block half-tile, or MMA row g)
+        const int sub4 = lane & 3;     // 0..3 (group-of-16 index within 64-dim half, or MMA col l)
+        const int sub16 = lane & 15;   // 0..15 (float4 index within 64-dim half for FP32 idx_pooled)
+        const int grp2 = lane >> 4;    // 0..1 (block parity for FP32 idx_pooled)
         const int warp_global = cta * kPfWarps + warp;
         const int total_warps = n_cta * kPfWarps;
 
-        // Quantize query heads per group of 16 only when the fast INT8-g16 path will execute.
-        const int q8_chunks = (idx_pooled != nullptr) ? (q8_lim >> 5) : ((q8_lim + 31) >> 5);
-        if (q8_chunks > 0) {
-            const int g16 = lane >> 2;
-            const int l4 = lane & 3;
-            const int total_qh = n_q * kIdxQHeads;
-            for (int qh = warp; qh < total_qh; qh += kPfWarps) {
-                const float4 v = reinterpret_cast<const float4*>(q_idx + (int64_t) qh * kIdxDim)[lane];
-                float am = 0.0f;
-                if (isfinite(v.x)) am = fmaxf(am, fabsf(v.x));
-                if (isfinite(v.y)) am = fmaxf(am, fabsf(v.y));
-                if (isfinite(v.z)) am = fmaxf(am, fabsf(v.z));
-                if (isfinite(v.w)) am = fmaxf(am, fabsf(v.w));
-                am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
-                am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
-                const float sc = am > 0.0f ? (am / 127.0f) : 0.0f;
-                const float inv = sc > 0.0f ? (1.0f / sc) : 0.0f;
-                reinterpret_cast<int32_t*>(sq[qh])[lane] = pack_i8x4(v.x, v.y, v.z, v.w, inv);
-                if (l4 == 0) sqs[qh][g16] = sc;
-            }
-            __syncthreads();
-
-            constexpr int kQReg = (NQ == 1) ? kIdxQHeads : 1;
-            int4 q0_r[kQReg];
-            float qs0_r[kQReg];
-            if constexpr (NQ == 1) {
-#pragma unroll
-                for (int h = 0; h < kIdxQHeads; ++h) {
-                    q0_r[h] = sq[h][sub];
-                    qs0_r[h] = sqs[h][sub];
-                }
-            }
-
-            // Fast INT8-g16 DP4A scan: every 32-block chunk sits inside one contiguous 64-block chunk of idx_q8.
-            for (int ch = warp_global; ch < q8_chunks; ch += total_warps) {
-                const int b_chunk = ch << 5;
-                const bool full_chunk = (b_chunk + 32 <= q8_lim);
-                const uint8_t* chunk_base = pf_q8_row_ptr(idx_q8, q8_stride, b_chunk);
-#pragma unroll 1
-                for (int u = 0; u < 8; ++u) {
-                    const int off = (u << 2) + grp;
-                    const bool valid = full_chunk || (b_chunk + off < q8_lim);
-                    const uint8_t* row = chunk_base + (size_t) (valid ? off : 0) * kQsaDecQ8RowBytes;
-                    const int4 k16 = valid ? __ldg(reinterpret_cast<const int4*>(row) + sub) : make_int4(0, 0, 0, 0);
-                    const float ks =
-                        valid ? __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(row + 128) + sub)))
-                              : 0.0f;
-#pragma unroll
-                    for (int t = 0; t < NQ; ++t) {
-                        if (t >= n_q) break;
-                        float sc = 0.0f;
-#pragma unroll
-                        for (int h = 0; h < kIdxQHeads; ++h) {
-                            int4 q16;
-                            float qsc;
-                            if constexpr (NQ == 1) {
-                                q16 = q0_r[h];
-                                qsc = qs0_r[h];
-                            } else {
-                                q16 = sq[t * kIdxQHeads + h][sub];
-                                qsc = sqs[t * kIdxQHeads + h][sub];
-                            }
-                            int32_t acc = __dp4a(k16.x, q16.x, 0);
-                            acc = __dp4a(k16.y, q16.y, acc);
-                            acc = __dp4a(k16.z, q16.z, acc);
-                            acc = __dp4a(k16.w, q16.w, acc);
-                            float d = static_cast<float>(acc) * (ks * qsc);
-                            d += __shfl_xor_sync(0xffffffffu, d, 4);
-                            d += __shfl_xor_sync(0xffffffffu, d, 2);
-                            d += __shfl_xor_sync(0xffffffffu, d, 1);
-                            if (valid && sub == 0 && d > 0.0f) sc += d;
-                        }
-                        if (valid && sub == 0) {
-                            const uint8_t bn = pf_score_bin(sc);
-                            s_buf[t][warp][off] = bn;
-                            atomicAdd(&s_hist[t][bn], 1u);
-                        }
-                    }
-                }
-                __syncwarp();
-                if (full_chunk || (b_chunk + lane < q8_lim)) {
-#pragma unroll
-                    for (int t = 0; t < NQ; ++t) {
-                        if (t >= n_q) break;
-                        pf_scores[(int64_t) t * pf.max_blocks + b_chunk + lane] = s_buf[t][warp][lane];
-                    }
-                }
-            }
+        // Load all n_q * 4 query heads (FP32 -> BF16x2, zeroing non-finite inputs) into s_q[qh][0..63].
+        const int total_qh = n_q * kIdxQHeads;
+        for (int qh = warp; qh < total_qh; qh += kPfWarps) {
+            const float4 v = reinterpret_cast<const float4*>(q_idx + (int64_t) qh * kIdxDim)[lane];
+            const float x0 = isfinite(v.x) ? v.x : 0.0f;
+            const float x1 = isfinite(v.y) ? v.y : 0.0f;
+            const float x2 = isfinite(v.z) ? v.z : 0.0f;
+            const float x3 = isfinite(v.w) ? v.w : 0.0f;
+            s_q[qh][lane * 2 + 0] = bf2(x0, x1);
+            s_q[qh][lane * 2 + 1] = bf2(x2, x3);
         }
+        __syncthreads();
 
-        // Exact FP32 tail / short-context scan over `idx_pooled` for [q8_chunks * 32, lim).
+        const int q8_chunks = (idx_pooled != nullptr) ? (q8_lim >> 5) : ((q8_lim + 31) >> 5);
         const int n_chunks = (lim + 31) >> 5;
-        if (idx_pooled != nullptr && q8_chunks < n_chunks) {
-            for (int ch = q8_chunks + warp_global; ch < n_chunks; ch += total_warps) {
-                const int b_chunk = ch << 5;
-                const bool full_chunk = (b_chunk + 32 <= lim);
-#pragma unroll 1
-                for (int u = 0; u < 8; ++u) {
-                    const int off = (u << 2) + grp;
-                    const int b = b_chunk + off;
-                    const bool valid = full_chunk || (b < lim);
-                    const float4* kp = valid ? reinterpret_cast<const float4*>(
-                                                   idx_pooled + (int64_t) b * pooled_stride + sub * 16)
-                                             : nullptr;
+
+        // Unified chunk loop: ch < q8_chunks reads compact 160 B/block INT8-g16 idx_q8 (3.2x bandwidth reduction),
+        // while ch >= q8_chunks reads FP32 idx_pooled directly (<= 63 tail blocks or short < 64K contexts).
+        for (int ch = warp_global; ch < n_chunks; ch += total_warps) {
+            const int b_chunk = ch << 5;
+            const bool use_q8 = (ch < q8_chunks);
+            const int ch_lim = use_q8 ? q8_lim : lim;
+            const bool full_chunk = (b_chunk + 32 <= ch_lim);
+            const uint8_t* chunk_base = use_q8 ? pf_q8_row_ptr(idx_q8, q8_stride, b_chunk) : nullptr;
+
 #pragma unroll
-                    for (int t = 0; t < NQ; ++t) {
-                        if (t >= n_q) break;
-                        float sc = 0.0f;
-#pragma unroll 1
-                        for (int h = 0; h < kIdxQHeads; ++h) {
-                            const float4* qp = reinterpret_cast<const float4*>(
-                                q_idx + ((int64_t) t * kIdxQHeads + h) * kIdxDim + sub * 16);
-                            float d = 0.0f;
-                            if (valid) {
-#pragma unroll 1
-                                for (int j = 0; j < 4; ++j) {
-                                    const float4 kv = __ldg(kp + j);
-                                    const float4 qv = __ldg(qp + j);
-                                    d = fmaf(kv.x, qv.x, d);
-                                    d = fmaf(kv.y, qv.y, d);
-                                    d = fmaf(kv.z, qv.z, d);
-                                    d = fmaf(kv.w, qv.w, d);
-                                }
-                            }
-                            d += __shfl_xor_sync(0xffffffffu, d, 4);
-                            d += __shfl_xor_sync(0xffffffffu, d, 2);
-                            d += __shfl_xor_sync(0xffffffffu, d, 1);
-                            if (valid && sub == 0 && d > 0.0f && isfinite(d)) sc += d;
+            for (int ts = 0; ts < 2; ++ts) {
+                const int b0 = b_chunk + (ts << 4);
+                float acc[NT][4] = {};
+
+#pragma unroll
+                for (int kh = 0; kh < 2; ++kh) {
+                    if (use_q8) {
+                        const int g_idx = kh * 4 + sub4;
+#pragma unroll
+                        for (int r2 = 0; r2 < 2; ++r2) {
+                            const int rr = (r2 << 3) + grp8;
+                            const bool vld = full_chunk || (b0 + rr < ch_lim);
+                            const uint8_t* row =
+                                chunk_base + (size_t) ((ts << 4) + (vld ? rr : 0)) * kQsaDecQ8RowBytes;
+                            const int4 c16 =
+                                vld ? __ldg(reinterpret_cast<const int4*>(row) + g_idx) : make_int4(0, 0, 0, 0);
+                            const float ks =
+                                vld ? __half2float(
+                                          __ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(row + 128) + g_idx)))
+                                    : 0.0f;
+                            const uint2 p0 = deq_i8x4_bf2(c16.x, ks);
+                            const uint2 p1 = deq_i8x4_bf2(c16.y, ks);
+                            const uint2 p2 = deq_i8x4_bf2(c16.z, ks);
+                            const uint2 p3 = deq_i8x4_bf2(c16.w, ks);
+                            uint4* dst = reinterpret_cast<uint4*>(&s_k[warp][rr][sub4 * 8]);
+                            dst[0] = make_uint4(p0.x, p0.y, p1.x, p1.y);
+                            dst[1] = make_uint4(p2.x, p2.y, p3.x, p3.y);
                         }
-                        if (valid && sub == 0) {
-                            const uint8_t bn = pf_score_bin(sc);
-                            s_buf[t][warp][off] = bn;
-                            atomicAdd(&s_hist[t][bn], 1u);
+                    } else {
+                        const int dim_off = kh * 64;
+#pragma unroll
+                        for (int r2 = 0; r2 < 8; ++r2) {
+                            const int rr = (r2 << 1) + grp2;
+                            const int b = b0 + rr;
+                            const float4 v =
+                                (full_chunk || b < ch_lim)
+                                    ? __ldg(reinterpret_cast<const float4*>(idx_pooled + (int64_t) b * pooled_stride +
+                                                                            dim_off) +
+                                            sub16)
+                                    : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                            *reinterpret_cast<uint2*>(&s_k[warp][rr][sub16 * 2]) =
+                                make_uint2(bf2(v.x, v.y), bf2(v.z, v.w));
+                        }
+                    }
+                    __syncwarp();
+
+#pragma unroll
+                    for (int kstep = 0; kstep < 4; ++kstep) {
+                        const int kw = kstep * 8 + sub4;
+                        const uint32_t a[4] = {s_k[warp][grp8][kw], s_k[warp][grp8 + 8][kw],
+                                               s_k[warp][grp8][kw + 4], s_k[warp][grp8 + 8][kw + 4]};
+                        const int qw = kh * 32 + kw;
+#pragma unroll
+                        for (int nt = 0; nt < NT; ++nt) {
+                            const uint32_t b0_q = s_q[nt * 8 + grp8][qw];
+                            const uint32_t b1_q = s_q[nt * 8 + grp8][qw + 4];
+                            mma_bf16_16816(acc[nt], a, b0_q, b1_q);
+                        }
+                    }
+                    __syncwarp();
+                }
+
+                const int r0 = b0 + grp8;
+                const int r1 = b0 + grp8 + 8;
+                const bool v0 = full_chunk || (r0 < ch_lim);
+                const bool v1 = full_chunk || (r1 < ch_lim);
+#pragma unroll
+                for (int nt = 0; nt < NT; ++nt) {
+                    float p0 = fmaxf(0.0f, acc[nt][0]) + fmaxf(0.0f, acc[nt][1]);
+                    float p1 = fmaxf(0.0f, acc[nt][2]) + fmaxf(0.0f, acc[nt][3]);
+                    p0 += __shfl_xor_sync(0xffffffffu, p0, 1);
+                    p1 += __shfl_xor_sync(0xffffffffu, p1, 1);
+                    if ((sub4 & 1) == 0) {
+                        const int tq = nt * 2 + (sub4 >> 1);
+                        if (tq < n_q) {
+                            if (v0) {
+                                const uint8_t bn0 = pf_score_bin(p0);
+                                s_buf[tq][warp][(ts << 4) + grp8] = bn0;
+                                atomicAdd(&s_hist[tq][bn0], 1u);
+                            }
+                            if (v1) {
+                                const uint8_t bn1 = pf_score_bin(p1);
+                                s_buf[tq][warp][(ts << 4) + grp8 + 8] = bn1;
+                                atomicAdd(&s_hist[tq][bn1], 1u);
+                            }
                         }
                     }
                 }
                 __syncwarp();
-                if (full_chunk || (b_chunk + lane < lim)) {
-#pragma unroll 1
-                    for (int t = 0; t < n_q; ++t)
-                        pf_scores[(int64_t) t * pf.max_blocks + b_chunk + lane] = s_buf[t][warp][lane];
+            }
+
+            if (full_chunk || (b_chunk + lane < ch_lim)) {
+#pragma unroll
+                for (int t = 0; t < NQ; ++t) {
+                    if (t >= n_q) break;
+                    pf_scores[(int64_t) t * pf.max_blocks + b_chunk + lane] = s_buf[t][warp][lane];
                 }
             }
         }
@@ -314,24 +317,24 @@ __device__ void score_hist_thresh_stage(const KvDiskPrefetchDev& pf, const float
         for (int t = 0; t < NQ; ++t) {
             if (t >= n_q) break;
             uint32_t* g_hist = pf.pf_hist + (int64_t) t * kKvDiskPfHistBins;
-            const uint32_t c = s_hist[t][threadIdx.x];
-            if (c != 0u) atomicAdd(g_hist + threadIdx.x, c);
+            const uint32_t c = s_hist[t][tid];
+            if (c != 0u) atomicAdd(g_hist + tid, c);
         }
     }
 
     __threadfence();
     __syncthreads();
-    if (threadIdx.x == 0) s_last = (atomicAdd(&pf.pf_ctl[kKvDiskPfMaxRows + 3], 1) == n_cta - 1) ? 1 : 0;
+    if (tid == 0) s_last = (atomicAdd(&pf.pf_ctl[kKvDiskPfMaxRows + 3], 1) == n_cta - 1) ? 1 : 0;
     __syncthreads();
     if (!s_last) return;
 
     __threadfence();
-    if (threadIdx.x == 0) pf.pf_ctl[kKvDiskPfMaxRows + 3] = 0;
+    if (tid == 0) pf.pf_ctl[kKvDiskPfMaxRows + 3] = 0;
     thresh_stage_inline(pf, lim, n_q, pf_k);
 }
 
 template <int NQ>
-__global__ void __launch_bounds__(kPfThreads, 4)
+__global__ void __launch_bounds__(kPfThreads, 2)
 disk_pf_score_hist_thresh_kernel(KvDiskPrefetchDev pf, const float* __restrict__ idx_pooled, int64_t pooled_stride,
                                  const uint8_t* __restrict__ idx_q8, int64_t q8_stride,
                                  const int32_t* __restrict__ idx_q8_synced, const float* __restrict__ q_idx,

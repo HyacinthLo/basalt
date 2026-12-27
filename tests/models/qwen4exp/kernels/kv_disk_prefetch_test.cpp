@@ -136,21 +136,6 @@ int test_selector_parity_and_invariance(cudaStream_t st, const std::string& dir)
 
         int bin_diffs = 0;
         for (int t = 0; t < 8; ++t) {
-            int8_t qq[kIdxQHeads][kIdxDim];
-            double qsc[kIdxQHeads][8]{};
-            for (int h = 0; h < kIdxQHeads; ++h) {
-                for (int g = 0; g < 8; ++g) {
-                    double am = 0.0;
-                    for (int j = 0; j < 16; ++j)
-                        am = std::max(am, std::fabs((double) h_q[((size_t) t * kIdxQHeads + h) * kIdxDim + g * 16 + j]));
-                    qsc[h][g] = am / 127.0;
-                    const double inv = qsc[h][g] > 0.0 ? 1.0 / qsc[h][g] : 0.0;
-                    for (int j = 0; j < 16; ++j) {
-                        const float x = h_q[((size_t) t * kIdxQHeads + h) * kIdxDim + g * 16 + j];
-                        qq[h][g * 16 + j] = (int8_t) std::max(-127, std::min(127, (int) std::lrint((double) x * inv)));
-                    }
-                }
-            }
             for (int64_t b = 0; b < flushed; ++b) {
                 double sc = 0.0;
                 if (b < synced) {
@@ -160,9 +145,10 @@ int test_selector_parity_and_invariance(cudaStream_t st, const std::string& dir)
                     for (int h = 0; h < kIdxQHeads; ++h) {
                         double dot = 0.0;
                         for (int g = 0; g < 8; ++g) {
-                            int32_t acc = 0;
-                            for (int j = 0; j < 16; ++j) acc += (int32_t) kc[g * 16 + j] * (int32_t) qq[h][g * 16 + j];
-                            dot += (double) acc * ((double) __half2float(__ushort_as_half(ks[g])) * qsc[h][g]);
+                            const double sf = (double) __half2float(__ushort_as_half(ks[g]));
+                            for (int j = 0; j < 16; ++j)
+                                dot += ((double) kc[g * 16 + j] * sf) *
+                                       (double) h_q[((size_t) t * kIdxQHeads + h) * kIdxDim + g * 16 + j];
                         }
                         if (dot > 0.0) sc += dot;
                     }
@@ -180,7 +166,7 @@ int test_selector_parity_and_invariance(cudaStream_t st, const std::string& dir)
                 if (std::abs(got - want) > 1) ++bin_diffs;
             }
         }
-        std::printf("  INT8-g16 + FP32-tail score-bin parity (stride=%lld, 8x6000): diffs=%d %s\n",
+        std::printf("  INT8-g16->BF16 MMA + FP32-tail score-bin parity (stride=%lld, 8x6000): diffs=%d %s\n",
                     (long long) q8_stride, bin_diffs, bin_diffs == 0 ? "ok" : "FAIL");
         if (bin_diffs != 0) ++bad;
 
