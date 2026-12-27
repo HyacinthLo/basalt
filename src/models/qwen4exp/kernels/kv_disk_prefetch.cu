@@ -187,8 +187,9 @@ __device__ void score_hist_thresh_stage(const KvDiskPrefetchDev& pf, const float
             }
             __syncthreads();
 
-            int4 q0_r[kIdxQHeads];
-            float qs0_r[kIdxQHeads];
+            constexpr int kQReg = (NQ == 1) ? kIdxQHeads : 1;
+            int4 q0_r[kQReg];
+            float qs0_r[kQReg];
             if constexpr (NQ == 1) {
 #pragma unroll
                 for (int h = 0; h < kIdxQHeads; ++h) {
@@ -202,7 +203,7 @@ __device__ void score_hist_thresh_stage(const KvDiskPrefetchDev& pf, const float
                 const int b_chunk = ch << 5;
                 const bool full_chunk = (b_chunk + 32 <= q8_lim);
                 const uint8_t* chunk_base = pf_q8_row_ptr(idx_q8, q8_stride, b_chunk);
-#pragma unroll
+#pragma unroll 1
                 for (int u = 0; u < 8; ++u) {
                     const int off = (u << 2) + grp;
                     const bool valid = full_chunk || (b_chunk + off < q8_lim);
@@ -211,9 +212,8 @@ __device__ void score_hist_thresh_stage(const KvDiskPrefetchDev& pf, const float
                     const float ks =
                         valid ? __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(row + 128) + sub)))
                               : 0.0f;
-#pragma unroll
-                    for (int t = 0; t < NQ; ++t) {
-                        if (t >= n_q) break;
+#pragma unroll 1
+                    for (int t = 0; t < n_q; ++t) {
                         float sc = 0.0f;
 #pragma unroll
                         for (int h = 0; h < kIdxQHeads; ++h) {
@@ -245,11 +245,9 @@ __device__ void score_hist_thresh_stage(const KvDiskPrefetchDev& pf, const float
                 }
                 __syncwarp();
                 if (full_chunk || (b_chunk + lane < q8_lim)) {
-#pragma unroll
-                    for (int t = 0; t < NQ; ++t) {
-                        if (t >= n_q) break;
+#pragma unroll 1
+                    for (int t = 0; t < n_q; ++t)
                         pf_scores[(int64_t) t * pf.max_blocks + b_chunk + lane] = s_buf[t][warp][lane];
-                    }
                 }
             }
         }
@@ -260,7 +258,7 @@ __device__ void score_hist_thresh_stage(const KvDiskPrefetchDev& pf, const float
             for (int ch = q8_chunks + warp_global; ch < n_chunks; ch += total_warps) {
                 const int b_chunk = ch << 5;
                 const bool full_chunk = (b_chunk + 32 <= lim);
-#pragma unroll
+#pragma unroll 1
                 for (int u = 0; u < 8; ++u) {
                     const int off = (u << 2) + grp;
                     const int b = b_chunk + off;
@@ -268,26 +266,25 @@ __device__ void score_hist_thresh_stage(const KvDiskPrefetchDev& pf, const float
                     const float4* kp = valid ? reinterpret_cast<const float4*>(
                                                    idx_pooled + (int64_t) b * pooled_stride + sub * 16)
                                              : nullptr;
-                    const float4 k0 = valid ? __ldg(kp + 0) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                    const float4 k1 = valid ? __ldg(kp + 1) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                    const float4 k2 = valid ? __ldg(kp + 2) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                    const float4 k3 = valid ? __ldg(kp + 3) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-#pragma unroll
-                    for (int t = 0; t < NQ; ++t) {
-                        if (t >= n_q) break;
+#pragma unroll 1
+                    for (int t = 0; t < n_q; ++t) {
                         float sc = 0.0f;
-#pragma unroll
+#pragma unroll 1
                         for (int h = 0; h < kIdxQHeads; ++h) {
                             const float4* qp = reinterpret_cast<const float4*>(
                                 q_idx + ((int64_t) t * kIdxQHeads + h) * kIdxDim + sub * 16);
-                            const float4 q0 = __ldg(qp + 0);
-                            const float4 q1 = __ldg(qp + 1);
-                            const float4 q2 = __ldg(qp + 2);
-                            const float4 q3 = __ldg(qp + 3);
-                            float d = k0.x * q0.x + k0.y * q0.y + k0.z * q0.z + k0.w * q0.w +
-                                      k1.x * q1.x + k1.y * q1.y + k1.z * q1.z + k1.w * q1.w +
-                                      k2.x * q2.x + k2.y * q2.y + k2.z * q2.z + k2.w * q2.w +
-                                      k3.x * q3.x + k3.y * q3.y + k3.z * q3.z + k3.w * q3.w;
+                            float d = 0.0f;
+                            if (valid) {
+#pragma unroll 1
+                                for (int j = 0; j < 4; ++j) {
+                                    const float4 kv = __ldg(kp + j);
+                                    const float4 qv = __ldg(qp + j);
+                                    d = fmaf(kv.x, qv.x, d);
+                                    d = fmaf(kv.y, qv.y, d);
+                                    d = fmaf(kv.z, qv.z, d);
+                                    d = fmaf(kv.w, qv.w, d);
+                                }
+                            }
                             d += __shfl_xor_sync(0xffffffffu, d, 4);
                             d += __shfl_xor_sync(0xffffffffu, d, 2);
                             d += __shfl_xor_sync(0xffffffffu, d, 1);
@@ -302,11 +299,9 @@ __device__ void score_hist_thresh_stage(const KvDiskPrefetchDev& pf, const float
                 }
                 __syncwarp();
                 if (full_chunk || (b_chunk + lane < lim)) {
-#pragma unroll
-                    for (int t = 0; t < NQ; ++t) {
-                        if (t >= n_q) break;
+#pragma unroll 1
+                    for (int t = 0; t < n_q; ++t)
                         pf_scores[(int64_t) t * pf.max_blocks + b_chunk + lane] = s_buf[t][warp][lane];
-                    }
                 }
             }
         }
