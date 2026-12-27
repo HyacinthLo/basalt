@@ -23,7 +23,7 @@ constexpr int kSegThreads = 256;
 constexpr int kSegWarps = kSegThreads / 32;
 constexpr int kSegRowChunk = 8;
 constexpr int kSegKStride = 36;   // 36 uint32_t = 72 BF16 (64 dims + 4-word pad: 0-way SMEM bank conflict)
-constexpr int kSegCollectCtasPerSeg = 16;
+constexpr int kSegQStride = 68;   // 68 uint32_t = 136 BF16 (128 dims + 4-word pad: 0-way SMEM bank conflict)
 
 // Matches kv_disk_prefetch.cu's monotone positive-float histogram bins [2^-6, 2^+10].
 constexpr int kSegBinShift = 19;
@@ -117,7 +117,7 @@ __device__ void seg_score_hist_thresh_stage(QsaSegTable seg_tab, KvDiskPrefetchD
                                             const int32_t* __restrict__ steps, int n_q, int pf_k,
                                             uint8_t* __restrict__ pf_scores, int cta, int n_cta, int seg_idx) {
     alignas(16) __shared__ uint32_t s_k[kSegWarps][16][kSegKStride];
-    alignas(16) __shared__ uint32_t s_q[kSegRowChunk * kSegQHeads][kSegDim / 2];
+    alignas(16) __shared__ uint32_t s_q[kSegRowChunk * kSegQHeads][kSegQStride];
     __shared__ uint32_t s_hist[kSegRowChunk][kKvDiskPfHistBins];
     __shared__ uint8_t s_buf[kSegRowChunk][kSegWarps][32];
     __shared__ int s_lim, s_last;
@@ -130,7 +130,7 @@ __device__ void seg_score_hist_thresh_stage(QsaSegTable seg_tab, KvDiskPrefetchD
             pf.pf_ctl[kCtlCountOff] = 0;
             pf.pf_ctl[kCtlCollectArrOff] = 0;
         }
-        if (tid < kKvDiskPfMaxBatchRows) pf.pf_ctl[kCtlSegEmitOff + tid] = 0;
+        for (int i = tid; i < kKvDiskPfMaxBatchRows; i += kSegThreads) pf.pf_ctl[kCtlSegEmitOff + i] = 0;
     }
 
     const QsaSeg sg = seg_tab.segs[seg_idx];
@@ -175,7 +175,7 @@ __device__ void seg_score_hist_thresh_stage(QsaSegTable seg_tab, KvDiskPrefetchD
             const int nt_max = (rlen + 1) >> 1;
 
             for (int i = tid; i < rlen * kKvDiskPfHistBins; i += kSegThreads) (&s_hist[0][0])[i] = 0u;
-            for (int i = tid; i < nt_max * 8 * (kSegDim / 2); i += kSegThreads) (&s_q[0][0])[i] = 0u;
+            for (int i = tid; i < nt_max * 8 * kSegQStride; i += kSegThreads) (&s_q[0][0])[i] = 0u;
             __syncthreads();
 
             // Load rlen * 4 query heads (FP32 -> BF16x2) into s_q[qh][0..63].
@@ -315,7 +315,7 @@ __device__ void seg_collect_stage(QsaSegTable seg_tab, KvDiskPrefetchDev pf, con
             for (int j = 0; j < n_seg; ++j)
                 if (pf.pf_ctl[kCtlSegLimOff + j] > 0) ++active;
             int cap = active > 0 ? static_cast<int>(pf.pf_cap / active) : static_cast<int>(pf.pf_cap);
-            if (cap < 256) cap = 256;
+            if (cap < 1) cap = 1;
             if (cap > static_cast<int>(pf.pf_cap)) cap = static_cast<int>(pf.pf_cap);
             s_seg_cap = cap;
         }
@@ -425,13 +425,15 @@ void kv_disk_prefetch_select_seg(const QsaSegTable& seg_tab, const float* q_idx,
     const int n_seg = seg_tab.n_seg;
     const int topk = pf_k > 0 ? pf_k : kKvDiskPrefetchTopK;
 
+    const int64_t max_score_per_seg = std::clamp<int64_t>(192 / n_seg, 4, 32);
     const unsigned ctas_per_seg =
-        static_cast<unsigned>(std::min<int64_t>(32, std::max<int64_t>(1, (pf.max_blocks + 511) / 512)));
+        static_cast<unsigned>(std::min<int64_t>(max_score_per_seg, std::max<int64_t>(1, (pf.max_blocks + 511) / 512)));
     disk_pf_seg_score_kernel<<<dim3(ctas_per_seg, static_cast<unsigned>(n_seg)), kSegThreads, 0, cs>>>(
         seg_tab, pf, q_idx, steps, nq, topk, pf_scores);
     check_seg_pf("pf_seg_score");
 
-    disk_pf_seg_collect_kernel<<<dim3(kSegCollectCtasPerSeg, static_cast<unsigned>(n_seg)), kSegThreads, 0, cs>>>(
+    const unsigned collect_ctas_per_seg = static_cast<unsigned>(std::clamp<int>(128 / n_seg, 2, 16));
+    disk_pf_seg_collect_kernel<<<dim3(collect_ctas_per_seg, static_cast<unsigned>(n_seg)), kSegThreads, 0, cs>>>(
         seg_tab, pf, pf_scores, nq);
     check_seg_pf("pf_seg_collect");
 }

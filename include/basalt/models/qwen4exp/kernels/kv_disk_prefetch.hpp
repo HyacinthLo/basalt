@@ -17,14 +17,14 @@ struct KvDiskDoorbell;
 
 /// Maximum verify-window query rows handled by the solo disk prefetch histogram.
 inline constexpr int kKvDiskPfMaxRows = 8;
-/// Maximum batch verify-window query rows handled by the multi-slot disk prefetch histogram.
-inline constexpr int kKvDiskPfMaxBatchRows = 64;
+/// Maximum batch verify-window query rows handled by the multi-slot disk prefetch histogram (matches kVerifyMaxT).
+inline constexpr int kKvDiskPfMaxBatchRows = 256;
 /// Monotone positive-float histogram bins (256 bins across [2^-6, 2^+10], 6.25% step per bin).
 inline constexpr int kKvDiskPfHistBins = 256;
 /// Upper bound on solo host prefetch staging capacity in blocks (8 MiB INT8 / 16 MiB FP16 pageable aligned).
 inline constexpr int64_t kKvDiskMaxPrefetchBlocks = 2048;
-/// Upper bound on multi-slot host prefetch staging capacity in blocks (16 MiB INT8 / 32 MiB FP16 pageable aligned).
-inline constexpr int64_t kKvDiskMaxBatchPrefetchBlocks = 4096;
+/// Upper bound on multi-slot host prefetch staging capacity in blocks (up to 128 MiB INT8 / 256 MiB FP16 at C >= 32).
+inline constexpr int64_t kKvDiskMaxBatchPrefetchBlocks = 32768;
 /// Default predicted top-K per query row for R[L-1.5] prefetch.
 inline constexpr int kKvDiskPrefetchTopK = 512;
 

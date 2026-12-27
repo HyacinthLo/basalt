@@ -44,6 +44,18 @@ inline int64_t kv_disk_staging_blocks(const QsaShapes& s, int64_t rows) {
     return need > kKvDiskMaxWindowBlocks ? need : kKvDiskMaxWindowBlocks;
 }
 
+/// Host prefetch staging capacity in blocks, shared by `kv_disk_bytes()` and `KvDiskBacking::init_prefetch()`.
+/// Scales multi-slot capacity at 1024 blocks/slot (floored at 4096, capped at kKvDiskMaxBatchPrefetchBlocks) so high
+/// concurrency (`C = 8..64`) retains full per-slot prefetch headroom without growing `C <= 4` footprints.
+inline constexpr int64_t kv_disk_prefetch_cap(int64_t staging_blocks, int n_slots) {
+    if (n_slots <= 1) return staging_blocks < kKvDiskMaxPrefetchBlocks ? staging_blocks : kKvDiskMaxPrefetchBlocks;
+    const int64_t per_slot = static_cast<int64_t>(n_slots) * 1024;
+    const int64_t want = per_slot < 4096 ? 4096
+                                         : (per_slot > kKvDiskMaxBatchPrefetchBlocks ? kKvDiskMaxBatchPrefetchBlocks
+                                                                                     : per_slot);
+    return staging_blocks < want ? staging_blocks : want;
+}
+
 /// Pinned mapped host doorbell shared between the GPU disk-resolve kernels and the CPU I/O worker.
 /// Padded so req_seq, done_seq and pf_req_seq sit on separate 64-byte cache lines.
 struct KvDiskDoorbell {
@@ -102,8 +114,7 @@ inline KvDiskBytes kv_disk_bytes(const QsaShapes& s, int n_layers, int64_t max_b
                                      : 0;
     const uint64_t half_scale_bytes = scale_elems * 2;   // FP16 scales, K and V (int8 only)
     const bool multi = n_slots > 1;
-    const int64_t pf_limit = multi ? kKvDiskMaxBatchPrefetchBlocks : kKvDiskMaxPrefetchBlocks;
-    const uint64_t pf_cap = (uint64_t) (staging_blocks < pf_limit ? staging_blocks : pf_limit);
+    const uint64_t pf_cap = static_cast<uint64_t>(kv_disk_prefetch_cap(staging_blocks, n_slots));
     const uint64_t pf_owner_pin = multi ? pf_cap * sizeof(int32_t) : 0ull;
     const uint64_t q8p_vram = (!multi && s.idx_dim > 0)
                                   ? (uint64_t) n_layers * (uint64_t) max_blocks * ((uint64_t) s.idx_dim + sizeof(uint16_t)) +
@@ -386,6 +397,7 @@ private:
     PrefetchFlight pf_{};
     std::vector<PendingPfHit> pf_ready_hits_;
     std::vector<PendingPfHit> pf_pending_hits_;
+    std::vector<uint64_t> pf_run_span_;
     std::vector<uint32_t> pf_miss_rem_;
     std::mutex drain_mu_;
     std::condition_variable drain_cv_;

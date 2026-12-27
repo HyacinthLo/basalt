@@ -428,8 +428,9 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                     PdlScope ppf2(false);
                     if (pf_batch) {
                         const int local_nqi = (int) (nqi - v_.ss_->qsa_ord0);
+                        const int seg_cap = std::min<int>((int) n, std::max<int>(1, (int) v_.slots_.size()));
                         const QsaSegTable nseg_tab{v_.d_qslots_[(size_t) nqi], v_.d_qrows_, v_.d_qsegs_, (int) n,
-                                                   (int) n};
+                                                   seg_cap};
                         kv_disk_prefetch_select_seg(nseg_tab, v_.qidx_, v_.step_, n, s,
                                                     nst.kv_disk->prefetch_dev_batch(local_nqi),
                                                     reinterpret_cast<uint8_t*>(v_.scores_), pfs);

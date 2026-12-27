@@ -49,8 +49,7 @@ bool alloc_pf_mapped_i32(size_t count, int32_t*& out_h, int32_t*& out_d, std::st
 
 bool KvDiskBacking::init_prefetch(std::string& err) {
     const bool multi = n_slots_ > 1;
-    const int64_t pf_limit = multi ? kKvDiskMaxBatchPrefetchBlocks : kKvDiskMaxPrefetchBlocks;
-    pf_cap_ = std::min<int64_t>(staging_blocks_, pf_limit);
+    pf_cap_ = kv_disk_prefetch_cap(staging_blocks_, n_slots_);
     pf_max_rows_ = multi ? kKvDiskPfMaxBatchRows : kKvDiskPfMaxRows;
 
     const size_t pf_blk_bytes = (size_t) pf_cap_ * sizeof(int32_t);
@@ -113,6 +112,7 @@ bool KvDiskBacking::init_prefetch(std::string& err) {
     pf_.run_state.reserve((size_t) pf_cap_);
     pf_ready_hits_.reserve((size_t) staging_blocks_);
     pf_pending_hits_.reserve((size_t) staging_blocks_);
+    pf_run_span_.reserve((size_t) pf_cap_);
     pf_miss_rem_.reserve((size_t) staging_blocks_);
     return true;
 }
@@ -140,6 +140,8 @@ void KvDiskBacking::release_prefetch() {
     pf_ready_hits_.shrink_to_fit();
     pf_pending_hits_.clear();
     pf_pending_hits_.shrink_to_fit();
+    pf_run_span_.clear();
+    pf_run_span_.shrink_to_fit();
     pf_miss_rem_.clear();
     pf_miss_rem_.shrink_to_fit();
     pf_cap_ = 0;
@@ -479,6 +481,18 @@ void KvDiskBacking::resolve_with_prefetch(uint32_t layer, uint32_t count, bool m
     uint32_t next_run = 0;
     uint32_t completed_runs = 0;
     uint32_t pending_hits_left = static_cast<uint32_t>(pf_pending_hits_.size());
+    if (pending_hits_left > 0) {
+        // Both miss_scratch_ and pf_.keys are sorted, so pf_pending_hits_ is already grouped by non-decreasing pf_run.
+        pf_run_span_.assign(pf_.runs_submitted, 0ull);
+        for (uint32_t p = 0; p < pending_hits_left;) {
+            const uint32_t r = pf_pending_hits_[p].pf_run;
+            uint32_t end = p + 1;
+            while (end < pending_hits_left && pf_pending_hits_[end].pf_run == r) ++end;
+            if (r < pf_run_span_.size())
+                pf_run_span_[r] = (static_cast<uint64_t>(p) << 32) | static_cast<uint64_t>(end - p);
+            p = end;
+        }
+    }
     bool host_copies_done = false;
     bool read_ok = true;
     std::string first_err;
@@ -514,16 +528,22 @@ void KvDiskBacking::resolve_with_prefetch(uint32_t layer, uint32_t count, bool m
     };
 
     auto finish_pf_run = [&](uint32_t pf_run, bool ok) {
-        for (PendingPfHit& ph : pf_pending_hits_) {
-            if (ph.pf_run != pf_run) continue;
+        if (pf_run >= pf_run_span_.size()) return;
+        const uint64_t span = pf_run_span_[pf_run];
+        const uint32_t cnt = static_cast<uint32_t>(span & 0xFFFFFFFFull);
+        if (cnt == 0) return;
+        pf_run_span_[pf_run] = 0ull;
+        const uint32_t beg = static_cast<uint32_t>(span >> 32);
+        for (uint32_t k = beg; k < beg + cnt; ++k) {
+            PendingPfHit& ph = pf_pending_hits_[k];
             if (ok) {
                 std::memcpy(h_stage_codes_ + (size_t) ph.miss_idx * (size_t) page_bytes_,
                             h_pf_codes_ + (size_t) ph.pf_idx * (size_t) page_bytes_, (size_t) page_bytes_);
             } else {
                 // Re-read this block via exact fallback path if its prefetch CQE failed.
-                const uint64_t k = miss_scratch_[ph.miss_idx].key;
-                const int stream_id = static_cast<int>(k >> 32);
-                const int32_t blk = static_cast<int32_t>(k & 0xFFFFFFFFull);
+                const uint64_t mk = miss_scratch_[ph.miss_idx].key;
+                const int stream_id = static_cast<int>(mk >> 32);
+                const int32_t blk = static_cast<int32_t>(mk & 0xFFFFFFFFull);
                 std::string rerr;
                 if (!file_.read_all(file_offset(stream_id, blk),
                                     h_stage_codes_ + (size_t) ph.miss_idx * (size_t) page_bytes_,

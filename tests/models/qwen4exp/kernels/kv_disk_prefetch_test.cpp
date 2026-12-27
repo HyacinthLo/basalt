@@ -914,6 +914,59 @@ int test_e2e_multislot_prefetch_resolve_parity(cudaStream_t st, const std::strin
     return bad;
 }
 
+// High-concurrency regression test: C=64 fair-share (0 starved slots when active > pf_cap/256) + C=32x8=256 rows.
+int test_high_c_fair_cap_and_256_rows(cudaStream_t st, const std::string& dir) {
+    int bad = 0;
+    const k::QsaShapes s = k::qsa_real_shapes();
+    constexpr int n_owners = 64;
+    const int64_t n_blocks = 512, flushed = 480;
+    k::KvDiskBacking disk;
+    std::string err;
+    if (!disk.init(dir, 1, n_blocks, s, err, 64, 4096, k::kKvInt8, n_owners)) return 1;
+    kvtest::Pools stage;
+    stage.alloc(n_blocks, s, false, 0, k::kKvInt8);
+    std::vector<kvtest::Pools> rings(n_owners);
+    for (int o = 0; o < n_owners; ++o) {
+        rings[o].alloc(64, s, true, 64, k::kKvInt8);
+        if (!rings[o].register_layer(disk, o, err) || !disk.flush_from_stage(o, stage.attn(nullptr), 0, flushed, st, err)) return 1;
+    }
+    const k::KvDiskBytes plan = k::kv_disk_bytes(s, 1, n_blocks, 4096, k::kKvInt8, n_owners), act = disk.actual_bytes();
+    if (plan.pinned != act.pinned || plan.pageable != act.pageable || plan.vram != act.vram) ++bad;
+    std::vector<float> hp((size_t) n_blocks * kIdxDim, 1.0f), hq((size_t) 256 * kIdxQHeads * kIdxDim, 1.0f);
+    std::vector<int32_t> hpt((size_t) n_blocks, -1), hst((size_t) 256 * k::kStepCount, 0);
+    for (int r = 0; r < 256; ++r) k::qsa_step_fill(hst.data() + r * k::kStepCount, (flushed + 8) * s.idx_block, s);
+    float *dp = dalloc<float>(hp.size()), *dq = dalloc<float>(hq.size());
+    int32_t *dpt = dalloc<int32_t>(hpt.size()), *dst = dalloc<int32_t>(hst.size());
+    uint8_t* dsc = dalloc<uint8_t>((size_t) 256 * n_blocks);
+    ck(cudaMemcpy(dp, hp.data(), hp.size() * 4, cudaMemcpyHostToDevice), "hp"); ck(cudaMemcpy(dq, hq.data(), hq.size() * 4, cudaMemcpyHostToDevice), "hq");
+    ck(cudaMemcpy(dpt, hpt.data(), hpt.size() * 4, cudaMemcpyHostToDevice), "hpt"); ck(cudaMemcpy(dst, hst.data(), hst.size() * 4, cudaMemcpyHostToDevice), "hst");
+    std::vector<k::QsaSegSlot> hsl(n_owners);
+    std::vector<k::QsaSeg> hsg(n_owners);
+    for (int o = 0; o < n_owners; ++o) { hsl[o].page_table = dpt; hsl[o].pooled = dp; hsl[o].pooled_stride = kIdxDim; hsg[o] = k::QsaSeg{o, o, 1, 0}; }
+    k::QsaSegSlot* dsl = dalloc<k::QsaSegSlot>(n_owners); k::QsaSeg* dsg = dalloc<k::QsaSeg>(n_owners);
+    ck(cudaMemcpy(dsl, hsl.data(), hsl.size() * sizeof(k::QsaSegSlot), cudaMemcpyHostToDevice), "hsl");
+    ck(cudaMemcpy(dsg, hsg.data(), hsg.size() * sizeof(k::QsaSeg), cudaMemcpyHostToDevice), "hsg64");
+    const k::KvDiskPrefetchDev pf = disk.prefetch_dev_batch(0);
+    k::kv_disk_prefetch_select_seg(k::QsaSegTable{dsl, dsg, dsg, 64, 64}, dq, dst, 64, s, pf, dsc, st, 256);
+    ck(cudaStreamSynchronize(st), "c64"); disk.drain_prefetch();
+    uint32_t cnt64 = 0, cnt256 = 0;
+    ck(cudaMemcpy(&cnt64, (const void*) &pf.doorbell->pf_count, 4, cudaMemcpyDeviceToHost), "cnt64");
+    std::vector<int32_t> owners64(cnt64);
+    if (cnt64 > 0) ck(cudaMemcpy(owners64.data(), pf.pf_owners, cnt64 * 4, cudaMemcpyDeviceToHost), "own64");
+    std::set<int32_t> uniq64(owners64.begin(), owners64.end());
+    for (int o = 0; o < 32; ++o) hsg[o] = k::QsaSeg{o, o * 8, 8, 0};
+    ck(cudaMemcpy(dsg, hsg.data(), 32 * sizeof(k::QsaSeg), cudaMemcpyHostToDevice), "hsg32");
+    k::kv_disk_prefetch_select_seg(k::QsaSegTable{dsl, dsg, dsg, 256, 32}, dq, dst, 256, s, pf, dsc, st, 256);
+    ck(cudaStreamSynchronize(st), "c32x8"); disk.drain_prefetch();
+    ck(cudaMemcpy(&cnt256, (const void*) &pf.doorbell->pf_count, 4, cudaMemcpyDeviceToHost), "cnt256");
+    const bool ok = (uniq64.size() == 64 && cnt64 == 4096 && cnt256 > 0 && !disk.has_error());
+    std::printf("  high-C scaling (C=64x1 fair owners=%zu/64 cnt=%u; C=32x8=256 cnt=%u): %s\n", uniq64.size(), cnt64, cnt256, ok ? "ok" : "FAIL");
+    if (!ok) ++bad;
+    for (void* p : {(void*) dp, (void*) dq, (void*) dpt, (void*) dst, (void*) dsc, (void*) dsl, (void*) dsg}) ck(cudaFree(p), "f");
+    disk.release(); stage.free_all(); for (auto& r : rings) r.free_all();
+    return bad;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -938,6 +991,7 @@ int main(int argc, char** argv) {
     bad += test_seg_bf16_selector_parity(st, dir.string());
     bad += test_e2e_multislot_prefetch_resolve_parity(st, dir.string(), k::kKvInt8);
     bad += test_e2e_multislot_prefetch_resolve_parity(st, dir.string(), k::kKvF16);
+    bad += test_high_c_fair_cap_and_256_rows(st, dir.string());
     if (do_bench) run_bench(st, dir.string(), iters);
     ck(cudaStreamDestroy(st), "destroy");
     std::filesystem::remove_all(dir, ec);
