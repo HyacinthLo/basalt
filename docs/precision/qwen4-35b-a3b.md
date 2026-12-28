@@ -22,6 +22,11 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
   pack's E4M3 `hc_fp8` rows through the drafter's own FP8 read, which gives each token the same bits at any window
   width; a pack with BF16 hc matrices takes its BF16 read. Only the drafts depend on these cells: the target verifies
   every draft, so the output is unchanged.
+- **Prompt GDN:** chunked 16-token delta-rule recurrence packs the intra-chunk triangular solve and masked QK
+  control matrices as BF16 MMA fragments with FP32 accumulation (`gdn_prompt.cu`), keeping state and gate
+  prefixes in FP32. With the published NVFP4 pack, INT8 KV and drafting off, the full paired suite (417
+  conversations, 205,459 assistant positions) measured a mean KLD change of +0.000016 ± 0.000279 and a top-1
+  agreement change of −0.0419 ± 0.0352 percentage points against the previous TF32 control path.
 - **Idle slot reuse:** with single-card INT8 KV and MTP batch drafting, a matching checkpoint can also supply the
   committed text that follows it from its idle slot. This requires the same next pick and a valid draft window. When
   the original suffix exceeds `--short-read`, the restore still starts at the checkpoint: replaying those rows in a
