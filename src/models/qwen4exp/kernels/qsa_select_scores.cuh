@@ -320,31 +320,33 @@ block_scores_bf16_kernel(const float* __restrict__ pooled, int64_t ps, const flo
     const int64_t q0 = (int64_t) blockIdx.y * BF_QT;
     // the key range: blocks below the tile's largest n_bid (each query writes below its own)
     __shared__ int s_hi;
+    __shared__ int s_nbid[BF_QT];
     if (t == 0) s_hi = 0;
     __syncthreads();
-    if (t < BF_QT && q0 + t < nq) atomicMax(&s_hi, steps[(q0 + t) * kStepCount + kStepNBid]);
+    if (t < BF_QT) {
+        const int nb = q0 + t < nq ? steps[(q0 + t) * kStepCount + kStepNBid] : 0;
+        s_nbid[t] = nb;
+        if (nb > 0) atomicMax(&s_hi, nb);
+    }
     __syncthreads();
     const int64_t hi = s_hi < reach ? s_hi : reach;
     const int64_t first = (int64_t) blockIdx.x * BF_NB, stride = (int64_t) gridDim.x * BF_NB;
     if (first >= hi) return;
     // A fragments: rows r = (warp * BF_QT_W + qt) * 16 + gid (+ 8): query q0 + r / 4, indexer head r % 4
     uint32_t qa[BF_QT_W][IDX_DIM / 16][4];
-    int nbid[BF_QT_W][2];
-    int64_t qrow[BF_QT_W][2];
 #pragma unroll
     for (int qt = 0; qt < BF_QT_W; ++qt) {
 #pragma unroll
         for (int half = 0; half < 2; ++half) {
             const int r = (warp * BF_QT_W + qt) * 16 + gid + half * 8;
-            qrow[qt][half] = q0 + r / 4;
-            nbid[qt][half] = qrow[qt][half] < nq ? steps[qrow[qt][half] * kStepCount + kStepNBid] : 0;
-            const float* qp = q_idx + (qrow[qt][half] < nq ? qrow[qt][half] : 0) * IDX_HEADS * IDX_DIM + (r % 4) * IDX_DIM;
+            const int64_t qr = q0 + (r >> 2);
+            const float* qp = q_idx + (qr < nq ? qr : 0) * IDX_HEADS * IDX_DIM + (r & 3) * IDX_DIM;
 #pragma unroll
             for (int k = 0; k < IDX_DIM / 16; ++k)
 #pragma unroll
                 for (int col = 0; col < 2; ++col) {
                     float2 v = make_float2(0.f, 0.f);
-                    if (qrow[qt][half] < nq) v = *reinterpret_cast<const float2*>(qp + k * 16 + lid * 2 + col * 8);
+                    if (qr < nq) v = *reinterpret_cast<const float2*>(qp + k * 16 + lid * 2 + col * 8);
                     qa[qt][k][half + 2 * col] = bf2(v.x, v.y);
                 }
         }
@@ -416,9 +418,11 @@ block_scores_bf16_kernel(const float* __restrict__ pooled, int64_t ps, const flo
                 }
                 const float sum = (high ? v[1] : v[0]) + __shfl_xor_sync(0xffffffffu, high ? v[0] : v[1], 8);
                 const int half = j / 2;
+                const int qi_loc = (warp * BF_QT_W + qt) * 4 + (gid >> 2) + half * 2;
+                const int64_t qr = q0 + qi_loc;
                 const int64_t b = b0 + (gid & 3) * 8 + lid * 2 + (j & 1);
-                if (qrow[qt][half] < nq && b < nbid[qt][half] && b < max_blocks)
-                    out[qrow[qt][half] * max_blocks + b] = sum;
+                if (qr < nq && b < s_nbid[qi_loc] && b < max_blocks)
+                    out[qr * max_blocks + b] = sum;
             }
         }
         if (more) store(1 - buf);
