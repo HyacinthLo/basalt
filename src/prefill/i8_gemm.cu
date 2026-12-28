@@ -244,9 +244,8 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
     }
     __syncthreads();
 
-    // Thread 0 drives the TMA ring ahead by C::ST stages while also computing with warp 0: eliminating the 17th
-    // dedicated producer warp keeps warp count at a multiple of 4 (16 warps = 4/scheduler -> 128 regs/thread on Big16,
-    // 8 warps = 2/scheduler -> 255 regs/thread on Big) with zero local spills and full next-tile epilogue overlap.
+    // Thread 0 drives the TMA ring ahead by C::ST stages while also computing with warp 0: keeping the CTA at 8 warps
+    // (2/scheduler -> 255 regs/thread on Big) eliminates local spills while preserving full next-tile epilogue overlap.
     int prod_b = (int) blockIdx.x, prod_u = u0, prod_kt = 0, prod_n = 0;
     bool prod_has = false;
     Piece prod_pc{};
