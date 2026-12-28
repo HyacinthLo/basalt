@@ -384,14 +384,23 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     int64_t sel_win = m.sel_batch, sel_stride = m.max_blocks;
     const bool bf_ready = basalt::kernels::qsa_block_scores_bf16_ready(s);
     if (bf_ready) {
-        const int64_t cols = std::min<int64_t>(m.max_blocks, (tp_nbid + 2 + 63) / 64 * 64);
-        // a window's scores stay in the L2 between the scorer and the select (96 MB on the 5090)
-        constexpr int64_t kWindowScoreBytes = 24ll << 20;
-        const int64_t rows = std::min((m.sel_batch * m.max_blocks) / cols, kWindowScoreBytes / (cols * 4)) / 256 * 256;
-        if (rows > m.sel_batch) {
-            sel_win = std::min<int64_t>(rows, 4096);
-            sel_stride = cols;
+        static std::atomic<int> l2_bytes[64];
+        int dev = 0;
+        cudaGetDevice(&dev);
+        int l2 = (dev >= 0 && dev < 64) ? l2_bytes[dev].load(std::memory_order_relaxed) : 0;
+        if (l2 == 0 && dev >= 0 && dev < 64) {
+            cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev);
+            l2_bytes[dev].store(l2 > 0 ? l2 : -1, std::memory_order_relaxed);
         }
+        const int64_t cols = std::min<int64_t>(m.max_blocks, (tp_nbid + 2 + 63) / 64 * 64);
+        // Keep a window's scores resident in L2 between scorer and top-k (cap at 24 MiB on 96 MB L2 cards so
+        // qsa_prompt_stream stays eligible at <= 256 rows, and at 3/4 of smaller L2s such as GB10's 24 MB).
+        const int64_t l2_cap = l2 > 0 ? (int64_t) l2 * 3 / 4 : (24ll << 20);
+        const int64_t budget = std::min<int64_t>(24ll << 20, l2_cap);
+        const int64_t max_rows = std::min<int64_t>((m.sel_batch * m.max_blocks) / cols, 4096);
+        const int64_t rows = std::clamp<int64_t>((budget / (cols * 4)) / 128 * 128, 128, max_rows);
+        sel_win = rows;
+        sel_stride = cols;
     }
     for (int64_t t0 = 0; t0 < T; t0 += sel_win) {
         const int64_t nb = std::min(sel_win, T - t0);
