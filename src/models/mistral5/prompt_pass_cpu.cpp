@@ -6,10 +6,10 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/clock.hpp"
 #include "models/mistral5/queued_copy.hpp"
 
 #include <algorithm>
-#include <chrono>
 #include <future>
 #include <utility>
 #include <vector>
