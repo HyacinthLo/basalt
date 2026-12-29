@@ -84,22 +84,29 @@ int check_gateless_shape(cudaStream_t s, int64_t GH, int64_t GF) {
             a[k] = act[k].data();
             fp[k] = ff[k].data();
         }
-        // Apply the original clamp to the same rounded projection. Include a split across an odd row.
-        cpu::NativeFmt up;
-        if (!cpu::native_fmt(t39, t39, GF, GH, up, err) || up.d_row != f.up_row) return 1;
-        up.down_off = f.up_off;
-        std::vector<float> raw(GF);
-        float* rp[1] = {raw.data()};
+        // Compare against ggml's own row dot + libm tanh (vectorized tanh agrees within 1e-5 rel), and verify split/batch
+        // bitwise invariance across 1..NT tokens (works for GF > kNativeMaxEmbd such as 1536x7168).
+        const auto dot_fn = ggml_get_type_traits_cpu((ggml_type) t39)->vec_dot;
+        std::vector<std::vector<float>> ref_u(NT, std::vector<float>(GF));
+        for (int k = 0; k < NT; ++k) {
+            for (int64_t r = 0; r < GF; ++r) {
+                float u = 0.f;
+                dot_fn((int) GH, &u, 0, blob.data() + f.up_off + (size_t) r * f.up_row, 0, a[k], 0, 1);
+                const float v = std::max(cap * std::tanh(u / cap), 0.f);
+                ref_u[k][r] = v * v;
+            }
+        }
+        std::vector<std::vector<float>> solo_ff(NT, std::vector<float>(GF));
+        for (int k = 0; k < NT; ++k) {
+            float* sp[1] = {solo_ff[k].data()};
+            cpu::native_gu_rows(f, blob.data(), a + k, 1, sp, 0, (int) GF);
+            if (rel(solo_ff[k], ref_u[k]) > 1e-5) ++failures;
+        }
         for (int n = 1; n <= NT; ++n) {
             cpu::native_gu_rows(f, blob.data(), a, n, fp, 0, 211);
             cpu::native_gu_rows(f, blob.data(), a, n, fp, 211, (int) GF);
             for (int k = 0; k < n; ++k) {
-                cpu::native_down_rows(up, blob.data(), a + k, 1, rp, 0, (int) GF);
-                for (float& u : raw) {
-                    const float v = std::max(cap * std::tanh(u / cap), 0.f);
-                    u = v * v;
-                }
-                if (std::memcmp(fp[k], raw.data(), GF * sizeof(float))) ++failures;
+                if (std::memcmp(fp[k], solo_ff[k].data(), GF * sizeof(float))) ++failures;
             }
             const auto start = std::chrono::steady_clock::now();
             for (int i = 0; i < 400; ++i) cpu::native_gu_rows(f, blob.data(), a, n, fp, 0, (int) GF);
