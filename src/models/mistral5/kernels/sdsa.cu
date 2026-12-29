@@ -505,28 +505,32 @@ void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_
 
 #include "sdsa_panels.cuh"
 
-void idx_panels(const SdsaCache& c, int count, const float* qf, int rows, uint32_t* keys, float* queries, void* stream) {
+void idx_panels(const SdsaCache& c, int count, const float* qf, int rows, uint32_t* keys, float* queries, void* stream,
+                int heads) {
     if (count <= 0 || rows < 32) return;
+    if (heads != 4 && heads != 8) basalt::throw_runtime("mistral5 idx_panels: the indexer has 4 or 8 heads");
     if (rows % 32 != 0) basalt::throw_runtime("mistral5 idx_panels: rows must be a multiple of 32");
     if (((uintptr_t) keys & 15u) != 0 || ((uintptr_t) queries & 15u) != 0 || ((uintptr_t) qf & 15u) != 0)
         basalt::throw_runtime("mistral5 idx_panels: buffers must be 16-byte aligned");
     const cudaStream_t st = (cudaStream_t) stream;
     bk::launch_pdl(idx_key_panels_kernel, dim3((unsigned) ((count + kKeyPanel - 1) / kKeyPanel)), dim3(256), 0, st,
                    c.idx, idx_stride(c), keys, count, 0);
-    bk::launch_pdl(idx_query_panels_kernel, dim3((unsigned) (rows / 32)), dim3(256), 0, st,
-                   reinterpret_cast<const float4*>(qf), reinterpret_cast<uint4*>(queries));
+    bk::launch_pdl(heads == 4 ? idx_query_panels_kernel<4> : idx_query_panels_kernel<8>, dim3((unsigned) (rows / 32)),
+                   dim3(256), 0, st, reinterpret_cast<const float4*>(qf), reinterpret_cast<uint4*>(queries));
     check("idx_panels");
 }
 
 void idx_panel_scores(const float* queries, const float* qw, const int32_t* pos, int rows, int top_k,
-                      const uint32_t* keys, int live, float* scores, int64_t ld, void* stream) {
+                      const uint32_t* keys, int live, float* scores, int64_t ld, void* stream, int heads) {
     if (rows <= 0 || live <= top_k) return;
+    if (heads != 4 && heads != 8) basalt::throw_runtime("mistral5 idx_panel_scores: the indexer has 4 or 8 heads");
     if (rows % 32 != 0) basalt::throw_runtime("mistral5 idx_panel_scores: rows must be a multiple of 32");
     const int n_tiles = (live + kKeyPanel - 1) / kKeyPanel;
     const bool cs = panel_use_stream_stores(rows, ld, stream);
-    bk::launch_pdl(cs ? idx_panel_scores_kernel<true> : idx_panel_scores_kernel<false>, panel_score_grid(rows, n_tiles, stream),
-                   dim3(256), 0, (cudaStream_t) stream, reinterpret_cast<const uint4*>(queries), qw, pos, top_k, keys, scores,
-                   ld, PanelScreen{}, 0, n_tiles, 0);
+    const auto kernel = heads == 4 ? (cs ? idx_panel_scores_kernel<4, true> : idx_panel_scores_kernel<4, false>)
+                                   : (cs ? idx_panel_scores_kernel<8, true> : idx_panel_scores_kernel<8, false>);
+    bk::launch_pdl(kernel, panel_score_grid(rows, n_tiles, stream), dim3(256), 0, (cudaStream_t) stream,
+                   reinterpret_cast<const uint4*>(queries), qw, pos, top_k, keys, scores, ld, PanelScreen{}, 0, n_tiles, 0);
     check("idx_panel_scores");
 }
 
@@ -537,7 +541,7 @@ void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, 
     const cudaStream_t st = (cudaStream_t) stream;
     const int64_t cs = idx_stride(c);
     if (rows <= 8) {
-        const int dec_rows = 16 / heads;
+        const int dec_rows = heads == 4 ? kDecScoreRows<4> : kDecScoreRows<8>;
         const dim3 grid((unsigned) ((max_keys + kDecScoreKeys - 1) / kDecScoreKeys), (unsigned) ((rows + dec_rows - 1) / dec_rows));
         bk::launch_pdl(heads == 4 ? idx_scores_decode_kernel<4> : idx_scores_decode_kernel<8>, grid, dim3(kDecScoreWarps * 32), 0,
                        st, qf, qw, pos, rows, top_k, c.idx, cs, scores, ld);

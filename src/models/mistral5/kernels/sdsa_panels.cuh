@@ -31,18 +31,26 @@ __device__ __forceinline__ uint32_t idx_panel_four(const float4& v) {
            (uint32_t) to_e4m3(v.w) << 24;
 }
 
-// One warp prepares four positions for all four MMA k-steps (k=32 each).
-// Every lane pairs the two heads it adds first across the two MMA rows (0+1 or 2+3).
+// One warp prepares four positions across H/4 four-head halves for all four MMA k-steps (k=32 each).
+// Every lane pairs the two heads it adds first across the two MMA rows (0+1 or 2+3 per half).
+template <int H>
 __global__ void idx_query_panels_kernel(const float4* __restrict__ src, uint4* __restrict__ panel) {
+    static_assert(H == 4 || H == 8, "4 or 8 indexer heads");
+    constexpr int kHalves = H / 4;
     bk::pdl_wait();
     const int w = (int) blockIdx.x * 8 + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     const int g = lane >> 2, t = lane & 3;
+    const int r = w * 4 + (g >> 1);
 #pragma unroll
-    for (int step = 0; step < 4; ++step) {
-        const float4* q = src + ((size_t) w * 16 + 2 * g) * 32 + step * 8 + t;
-        panel[((size_t) w * 4 + step) * 32 + lane] =
-            make_uint4(idx_panel_four(q[0]), idx_panel_four(q[32]), idx_panel_four(q[4]), idx_panel_four(q[32 + 4]));
+    for (int tau = 0; tau < kHalves; ++tau) {
+        const int hb = tau * 4 + (g & 1) * 2;
+#pragma unroll
+        for (int step = 0; step < 4; ++step) {
+            const float4* q = src + ((size_t) r * H + hb) * 32 + step * 8 + t;
+            panel[(((size_t) w * kHalves + tau) * 4 + step) * 32 + lane] =
+                make_uint4(idx_panel_four(q[0]), idx_panel_four(q[32]), idx_panel_four(q[4]), idx_panel_four(q[32 + 4]));
+        }
     }
 }
 
@@ -89,15 +97,19 @@ __device__ __forceinline__ void panel_tile_issue(uint32_t* key_dst, float* scale
     }
 }
 
-// Paired-head dot products in exact original rounding order (matching idx_scores_wide_stage):
-// fold head pairs (0+1, 2+3) in registers, exchange one partial via __shfl_xor_sync(..., 4),
-// split adjacent key stripes evenly between the two lane groups, and emit float2 stores.
-// Full mode runs a persistent loop keeping packed query fragments in registers and double-buffering key panels.
-template <bool kStream, PanelMode Mode = PanelMode::Full>
+// Paired-head dot products in exact original rounding order (matching idx_scores_wide_stage<H>):
+// fold head pairs (0+1, 2+3; and 4+5, 6+7 for H=8) in registers, exchange one partial per half via
+// __shfl_xor_sync(..., 4), combine halves, split adjacent key stripes evenly, and emit float2 stores.
+// H=8 partitions the 16 key groups into 4x4 sub-tiles so accumulators stay in registers at 2 blocks/SM.
+template <int H, bool kStream, PanelMode Mode = PanelMode::Full>
 __global__ void __launch_bounds__(256, 2) idx_panel_scores_kernel(
     const uint4* __restrict__ query, const float* __restrict__ qw, const int32_t* __restrict__ pos, int top_k,
     const uint32_t* __restrict__ panel, float* __restrict__ scores, int64_t ld, PanelScreen screen,
     int k_tile_off = 0, int n_tiles = 0, int panel_base_tile = 0) {
+    static_assert(H == 4 || H == 8, "4 or 8 indexer heads");
+    constexpr int kHalves = H / 4;
+    constexpr int kParts = H == 4 ? 1 : 4;
+    constexpr int kPartJ = 16 / kParts;
     bk::pdl_wait();
     // Consecutive filter blocks read the same key tile for neighboring query panels.
     const unsigned tile = Mode == PanelMode::Filter ? blockIdx.y : blockIdx.x;
@@ -128,13 +140,20 @@ __global__ void __launch_bounds__(256, 2) idx_panel_scores_kernel(
     const int n = pos[r] + 1;
     const bool row_live = n > top_k;
     const TopCut cut = Mode == PanelMode::Filter ? screen.cuts[r] : TopCut{};
-    const float w0 = qw[(size_t) r * 4 + h], w1 = qw[(size_t) r * 4 + h + 1];
+    float w0[kHalves], w1[kHalves];
+#pragma unroll
+    for (int tau = 0; tau < kHalves; ++tau) {
+        w0[tau] = qw[(size_t) r * H + tau * 4 + h];
+        w1[tau] = qw[(size_t) r * H + tau * 4 + h + 1];
+    }
     const bool pair_ok = ((reinterpret_cast<uintptr_t>(scores) | (uintptr_t) ((size_t) ld * 4)) & 7u) == 0;
     float* row_dst = scores + (size_t) r * (size_t) ld;
-    uint4 packed[4];
+    uint4 packed[kHalves][4];
 #pragma unroll
-    for (int step = 0; step < 4; ++step)
-        packed[step] = query[(((size_t) query_tile * 8 + warp) * 4 + step) * 32 + lane];
+    for (int tau = 0; tau < kHalves; ++tau)
+#pragma unroll
+        for (int step = 0; step < 4; ++step)
+            packed[tau][step] = query[((((size_t) query_tile * 8 + warp) * kHalves + tau) * 4 + step) * 32 + lane];
     constexpr int kBufs = Mode == PanelMode::Full ? 2 : 1;
     __shared__ __align__(16) uint32_t key[kBufs][4096];
     __shared__ float scale[kBufs][kKeyPanel];
@@ -159,57 +178,73 @@ __global__ void __launch_bounds__(256, 2) idx_panel_scores_kernel(
             }
         }
         const int b = Mode == PanelMode::Full ? buf : 0;
-        float acc[16][4] = {};
-#pragma unroll
-        for (int step = 0; step < 4; ++step) {
-            const uint32_t a[4] = {packed[step].x, packed[step].y, packed[step].z, packed[step].w};
-#pragma unroll
-            for (int j = 0; j < 16; ++j) {
-                const int i = step * 1024 + j * 32 + lane;
-                mma_e4m3(acc[j], a, key[b][i], key[b][i + 512]);
-            }
-        }
-        // Consecutive heads share the low and high rows of each MMA result.
-        // Fold 0+1 and 2+3 in registers with explicit non-fused rounding (__fmul_rn / __fadd_rn).
-        // Always run __shfl_xor_sync unconditionally across all 32 lanes (4 rows share a warp).
         const unsigned bin = (unsigned) r * kStripes + ((unsigned) ti & (kStripes - 1));
+#pragma unroll 1
+        for (int part = 0; part < kParts; ++part) {
+            float acc[kHalves][kPartJ][4] = {};
 #pragma unroll
-        for (int j = 0; j < 16; j += 2) {
-            const int kk = j * 8 + (g & 1) * 8 + 2 * t;
-            float v[2];
+            for (int step = 0; step < 4; ++step) {
 #pragma unroll
-            for (int e = 0; e < 2; ++e) {
-                const float first = __fadd_rn(__fmul_rn(w0, fmaxf(acc[j][e], 0.f)),
-                                              __fmul_rn(w1, fmaxf(acc[j][2 + e], 0.f)));
-                const float next = __fadd_rn(__fmul_rn(w0, fmaxf(acc[j + 1][e], 0.f)),
-                                             __fmul_rn(w1, fmaxf(acc[j + 1][2 + e], 0.f)));
-                // Adjacent groups of four lanes exchange one partial each.
-                // The group writing the even key stripe takes the left result.
-                const float other = __shfl_xor_sync(0xffffffffu, h ? first : next, 4);
-                v[e] = __fmul_rn(__fadd_rn(h ? next : first, other), scale[b][kk + e]);
-            }
-            if constexpr (Mode == PanelMode::Sample) {
-                auto* dest = scores + r * kSampleKeys + ti * kKeyPanel + kk;
-                *reinterpret_cast<float2*>(dest) = make_float2(v[0], v[1]);
-            } else if constexpr (Mode == PanelMode::Filter) {
+                for (int j = 0; j < kPartJ; ++j) {
+                    const int jj = part * kPartJ + j;
+                    const int i = step * 1024 + jj * 32 + lane;
+                    const uint32_t b0 = key[b][i], b1 = key[b][i + 512];
 #pragma unroll
-                for (int e = 0; e < 2; ++e) {
-                    const int i = k0 + kk + e;
-                    const uint32_t keybits = order_key(v[e]);
-                    if (i < n && (keybits > cut.key || (keybits == cut.key && i < cut.equal_end))) {
-                        const unsigned at = atomicAdd(screen.counts + bin, 1u);
-                        if (at < kTopThreads)
-                            screen.kept[bin * kTopThreads + at] = (uint64_t(keybits) << 32) | uint32_t(i);
+                    for (int tau = 0; tau < kHalves; ++tau) {
+                        const uint32_t a[4] = {packed[tau][step].x, packed[tau][step].y, packed[tau][step].z,
+                                               packed[tau][step].w};
+                        mma_e4m3(acc[tau][j], a, b0, b1);
                     }
                 }
-            } else if (row_live && k0 + kk < n) {
-                float* dest = row_dst + (ti * kKeyPanel + kk);
-                if (pair_ok && k0 + kk + 1 < n) {
-                    if constexpr (kStream) __stcs(reinterpret_cast<float2*>(dest), make_float2(v[0], v[1]));
-                    else *reinterpret_cast<float2*>(dest) = make_float2(v[0], v[1]);
-                } else {
-                    st_score<kStream>(dest, v[0]);
-                    if (k0 + kk + 1 < n) st_score<kStream>(dest + 1, v[1]);
+            }
+            // Consecutive heads share the low and high rows of each MMA result.
+            // Fold 0+1 and 2+3 (and 4+5, 6+7 for H=8) with explicit non-fused rounding (__fmul_rn / __fadd_rn).
+            // Always run __shfl_xor_sync unconditionally across all 32 lanes (4 rows share a warp).
+#pragma unroll
+            for (int j = 0; j < kPartJ; j += 2) {
+                const int jj = part * kPartJ + j;
+                const int kk = jj * 8 + (g & 1) * 8 + 2 * t;
+                float v[2];
+#pragma unroll
+                for (int e = 0; e < 2; ++e) {
+                    float s4[kHalves];
+#pragma unroll
+                    for (int tau = 0; tau < kHalves; ++tau) {
+                        const float first = __fadd_rn(__fmul_rn(w0[tau], fmaxf(acc[tau][j][e], 0.f)),
+                                                      __fmul_rn(w1[tau], fmaxf(acc[tau][j][2 + e], 0.f)));
+                        const float next = __fadd_rn(__fmul_rn(w0[tau], fmaxf(acc[tau][j + 1][e], 0.f)),
+                                                     __fmul_rn(w1[tau], fmaxf(acc[tau][j + 1][2 + e], 0.f)));
+                        // Adjacent groups of four lanes exchange one partial each.
+                        // The group writing the even key stripe takes the left result.
+                        const float other = __shfl_xor_sync(0xffffffffu, h ? first : next, 4);
+                        s4[tau] = __fadd_rn(h ? next : first, other);
+                    }
+                    const float sum = kHalves == 1 ? s4[0] : __fadd_rn(s4[0], s4[kHalves - 1]);
+                    v[e] = __fmul_rn(sum, scale[b][kk + e]);
+                }
+                if constexpr (Mode == PanelMode::Sample) {
+                    auto* dest = scores + r * kSampleKeys + ti * kKeyPanel + kk;
+                    *reinterpret_cast<float2*>(dest) = make_float2(v[0], v[1]);
+                } else if constexpr (Mode == PanelMode::Filter) {
+#pragma unroll
+                    for (int e = 0; e < 2; ++e) {
+                        const int i = k0 + kk + e;
+                        const uint32_t keybits = order_key(v[e]);
+                        if (i < n && (keybits > cut.key || (keybits == cut.key && i < cut.equal_end))) {
+                            const unsigned at = atomicAdd(screen.counts + bin, 1u);
+                            if (at < kTopThreads)
+                                screen.kept[bin * kTopThreads + at] = (uint64_t(keybits) << 32) | uint32_t(i);
+                        }
+                    }
+                } else if (row_live && k0 + kk < n) {
+                    float* dest = row_dst + (ti * kKeyPanel + kk);
+                    if (pair_ok && k0 + kk + 1 < n) {
+                        if constexpr (kStream) __stcs(reinterpret_cast<float2*>(dest), make_float2(v[0], v[1]));
+                        else *reinterpret_cast<float2*>(dest) = make_float2(v[0], v[1]);
+                    } else {
+                        st_score<kStream>(dest, v[0]);
+                        if (k0 + kk + 1 < n) st_score<kStream>(dest + 1, v[1]);
+                    }
                 }
             }
         }
@@ -390,13 +425,14 @@ __global__ void __launch_bounds__(kTopThreads) idx_finish_screen(const uint64_t*
 // Keep every panel's lists in the score buffer until selection finishes. The selector's
 // 512-byte margin holds one retry position per query across the whole group.
 bool idx_panel_select(const float* queries, const float* qw, const int32_t* pos, const uint32_t* keys, int rows,
-                      int live, float* scores, int ld, int32_t* sel, void* scratch, void* stream) {
+                      int live, float* scores, int ld, int32_t* sel, void* scratch, void* stream, int heads) {
     const auto st = (cudaStream_t) stream;
     constexpr int K = kPanelTop;
     constexpr size_t per_row = kSampleKeys * sizeof(float) + sizeof(TopCut) +
                                kStripes * (sizeof(uint32_t) + kTopThreads * sizeof(uint64_t));
     static_assert(128 * per_row <= 32ull * 524288 * sizeof(float) && 128 * sizeof(int32_t) <= 512);
-    if ((rows != 32 && rows != 128) || (ld != (1 << 20) && !(ld == (1 << 19) && rows == 128)) ||
+    if ((heads != 4 && heads != 8) || (rows != 32 && rows != 128) ||
+        (ld != (1 << 20) && !(ld == (1 << 19) && rows == 128)) ||
         live <= ld / 2 + rows - 32 || live > ld || !queries || !qw || !pos || !keys || !scores || !sel || !scratch ||
         (((uintptr_t) queries | (uintptr_t) keys | (uintptr_t) scores | (uintptr_t) scratch) & 15u)) return false;
     const auto* q = reinterpret_cast<const uint4*>(queries);
@@ -406,17 +442,23 @@ bool idx_panel_select(const float* queries, const float* qw, const int32_t* pos,
     auto* retry = static_cast<int32_t*>(scratch);
     const PanelScreen buffers{cuts, counts, kept};
     const int groups = rows / 32, first = live - rows + 32;
-    bk::launch_pdl(idx_panel_scores_kernel<false, PanelMode::Sample>, dim3(kSampleKeys / kKeyPanel, groups), dim3(256), 0, st,
-                   q, qw, pos, K, keys, scores, int64_t(first), buffers, 0, 0, 0);
+    bk::launch_pdl(heads == 4 ? idx_panel_scores_kernel<4, false, PanelMode::Sample>
+                              : idx_panel_scores_kernel<8, false, PanelMode::Sample>,
+                   dim3(kSampleKeys / kKeyPanel, groups), dim3(256), 0, st, q, qw, pos, K, keys, scores, int64_t(first),
+                   buffers, 0, 0, 0);
     bk::launch_pdl(idx_screen_cut, dim3(rows), dim3(kTopThreads), 0, st, scores, first, cuts, counts);
-    bk::launch_pdl(idx_panel_scores_kernel<false, PanelMode::Filter>, dim3(groups, (live + kKeyPanel - 1) / kKeyPanel),
-                   dim3(256), 0, st, q, qw, pos, K, keys, scores, int64_t(live), buffers, 0, 0, 0);
+    bk::launch_pdl(heads == 4 ? idx_panel_scores_kernel<4, false, PanelMode::Filter>
+                              : idx_panel_scores_kernel<8, false, PanelMode::Filter>,
+                   dim3(groups, (live + kKeyPanel - 1) / kKeyPanel), dim3(256), 0, st, q, qw, pos, K, keys, scores,
+                   int64_t(live), buffers, 0, 0, 0);
     bk::launch_pdl(idx_finish_screen, dim3(rows), dim3(kTopThreads), 0, st, kept, counts, pos, retry, sel);
     check("idx_panel_select");
     // Recover one panel at a time in the same 32 score rows. Both stages skip
     // a position of -1, preserving completed selections even within a retry panel.
+    const size_t q_row_stride = (size_t) (heads / 4) * kIdxDim;
     for (int r = 0; r < rows; r += 32) {
-        idx_panel_scores(queries + r * kIdxDim, qw + r * kIdxHeads, retry + r, 32, K, keys, first + r, scores, ld, stream);
+        idx_panel_scores(queries + (size_t) r * q_row_stride, qw + (size_t) r * heads, retry + r, 32, K, keys, first + r,
+                         scores, ld, stream, heads);
         idx_topk(scores, ld, retry + r, 32, K, first + r, sel + r * K, retry + rows, stream);
     }
     return true;

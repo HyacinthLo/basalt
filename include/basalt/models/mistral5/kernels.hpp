@@ -301,27 +301,28 @@ void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_
 constexpr size_t idx_panel_key_bytes(int count) {
     return count > 0 ? (size_t) ((count + 127) / 128) * 4224u * sizeof(uint32_t) : 0u;
 }
-/// Bytes of query panels for `rows` prompt rows (rows * 4 * 128 bytes; caller passes a multiple of 32 rows).
-constexpr size_t idx_panel_query_bytes(int rows) {
-    return rows > 0 ? (size_t) (rows / 32) * 8u * 4u * 32u * 16u : 0u;
+/// Bytes of query panels for `rows` prompt rows (rows * heads * 128 bytes; caller passes a multiple of 32 rows, heads 4 or 8).
+constexpr size_t idx_panel_query_bytes(int rows, int heads = 4) {
+    return rows > 0 ? (size_t) (rows / 32) * (size_t) (heads / 4) * 8u * 4u * 32u * 16u : 0u;
 }
-/// Pack a contiguous chunk of four-head queries (`rows`, positive multiple of 32) and causal indexer keys (`0..count`)
+/// Pack a contiguous chunk of 4- or 8-head queries (`rows`, positive multiple of 32) and causal indexer keys (`0..count`)
 /// into MMA-order panels. `keys` holds at least idx_panel_key_bytes(count) bytes and `queries` at least
-/// idx_panel_query_bytes(rows) bytes; both must be 16-byte aligned.
-void idx_panels(const SdsaCache& c, int count, const float* qf, int rows, uint32_t* keys, float* queries, void* stream);
+/// idx_panel_query_bytes(rows, heads) bytes; both must be 16-byte aligned.
+void idx_panels(const SdsaCache& c, int count, const float* qf, int rows, uint32_t* keys, float* queries, void* stream,
+                int heads = 4);
 /// Pack query panels for `rows` (positive multiple of 32) and causal keys [0, count) split at `k_split`
 /// (positive multiple of 128) into separate `keys_lo` and `keys_hi` buffers (16-byte aligned).
 void idx_panels_split(const SdsaCache& c, int k_split, int count, const float* qf, int rows, float* queries,
-                      uint32_t* keys_lo, uint32_t* keys_hi, void* stream);
+                      uint32_t* keys_lo, uint32_t* keys_hi, void* stream, int heads = 4);
 /// Score a 32-aligned subrange of prepared query panels (`rows`, positive multiple of 32) against key panels bounded
 /// by `live` (which bounds pos[r] + 1). Writes scores [rows][ld] (even ld uses float2 stores; >32 MiB uses st.global.cs).
 void idx_panel_scores(const float* queries, const float* qw, const int32_t* pos, int rows, int top_k,
-                      const uint32_t* keys, int live, float* scores, int64_t ld, void* stream);
+                      const uint32_t* keys, int live, float* scores, int64_t ld, void* stream, int heads = 4);
 /// Score a 32-aligned subrange against one key-panel slice [k_offset, k_offset + k_count), writing columns [0, k_count).
 /// `panel_k_offset` is the absolute key index at `keys[0]` (multiple of 128; 0 for a full panel buffer).
 void idx_panel_scores_kchunk(const float* queries, const float* qw, const int32_t* pos, int rows, int top_k,
                              const uint32_t* keys, int k_offset, int k_count, float* scores, int64_t ld, void* stream,
-                             int panel_k_offset = 0);
+                             int panel_k_offset = 0, int heads = 4);
 /// Row group width (multiple of 32, capped to max_pass) for K-chunked prompt indexer passes.
 int idx_kchunk_rows(int max_pass, void* stream);
 /// Select top_k candidates for K-chunk index `kc` from scores [rows][ld] holding keys [kc*k_chunk, (kc+1)*k_chunk).
@@ -330,11 +331,11 @@ void idx_topk_kchunk(const float* scores, int64_t ld, const int32_t* pos, int ro
 /// Merge K-chunk candidate lists into sel [rows][top_k] in ascending position order (bit-identical to idx_topk).
 void idx_topk_kchunk_merge(const int32_t* pos, int rows, int top_k, int k_chunk, int chunks, int32_t* sel,
                            void* scratch, void* stream);
-/// Select 2,048 positions per four-head query in ascending order. The rows are consecutive and end at live - 1.
+/// Select 2,048 positions per 4- or 8-head query in ascending order. The rows are consecutive and end at live - 1.
 /// Screen 128 rows in the 512K and 1M buckets or 32 rows in 1M. Requires 32 * ld score floats, rows * 2048
 /// selected positions and idx_topk_scratch_bytes(32, 2048, ld) bytes of scratch. False requests ordinary selection.
 bool idx_panel_select(const float* queries, const float* qw, const int32_t* pos, const uint32_t* keys, int rows,
-                      int live, float* scores, int ld, int32_t* sel, void* scratch, void* stream);
+                      int live, float* scores, int ld, int32_t* sel, void* scratch, void* stream, int heads = 4);
 /// Each row's scores over keys 0..pos[r]: sum_h qw[r][h] relu(qf[r][h] . key) * key scale, into scores [rows][ld].
 /// Only rows whose pos[r] + 1 exceeds top_k are scored. `max_keys` bounds pos[r] + 1 (the grid).
 void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k, const SdsaCache& c,

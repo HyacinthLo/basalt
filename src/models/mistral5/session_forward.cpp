@@ -305,6 +305,7 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
         float* scores = w.scores;
         bool screen = false;
         const bool panel_ctx = !use_q8 && prompt_ && row0 == 0 && segs_.empty() && &w == &prompt_->work();
+        const size_t q_panel_row = (size_t) (H / 4) * (size_t) g_.idx_dim;
         if (panel_ctx) {
             // Only QKV remains live in the projection after idx_prepare. Lay out attention just past
             // QKV, followed by a whole score panel for retries, then the packed keys and queries.
@@ -312,15 +313,15 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
             const int64_t spare = (int64_t) w.R * (width - ld - qd) - 32 * kb;
             screen = (kb == (1 << 20) || (kb == (1 << 19) && w.pass >= 128)) &&
                      prompt_end <= pos_end && prompt_end - nrows >= kb / 2 &&
-                     nrows >= 2048 && nrows % 32 == 0 && w.pass >= 32 && H == 4 && g_.idx_dim == kIdxDim &&
+                     nrows >= 2048 && nrows % 32 == 0 && w.pass >= 32 && (H == 4 || H == 8) && g_.idx_dim == kIdxDim &&
                      g_.top_k == 2048 && m_.slots() == 1 && !m_.experts()->peer() && spare > 0 &&
-                     (size_t) spare * sizeof(float) >= idx_panel_key_bytes((int) prompt_end) + idx_panel_query_bytes(nrows);
+                     (size_t) spare * sizeof(float) >= idx_panel_key_bytes((int) prompt_end) + idx_panel_query_bytes(nrows, H);
             if (screen) {
                 att = w.proj + w.R * ld;
                 scores = att + w.R * qd;
                 k_panels = reinterpret_cast<uint32_t*>(scores + 32 * kb);
                 q_panels = reinterpret_cast<float*>(k_panels + idx_panel_key_bytes((int) prompt_end) / sizeof(*k_panels));
-                idx_panels(sc, (int) prompt_end, w.qf, nrows, k_panels, q_panels, stream_);
+                idx_panels(sc, (int) prompt_end, w.qf, nrows, k_panels, q_panels, stream_, H);
             } else {
                 prompt_->prepare_idx_panels(sc, pos_end, w.qf, nrows, H, k_panels, q_panels, stream_);
             }
@@ -340,7 +341,7 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
         // A prompt chunk's passes pick into w.sel side by side (it holds w.pass rows) and one attention takes the group: a
         // launch of one pass's rows (few of them deep into a long prompt) leaves most of the card idle.
         const bool kc_eligible = !screen && panel_ctx && prompt_->began() && nr_panel >= 32 && pos_end > g_.top_k &&
-                                 pos_end <= INT32_MAX && H == 4 && g_.idx_dim == kIdxDim && w.scores == w.upd;
+                                 pos_end <= INT32_MAX && (H == 4 || H == 8) && g_.idx_dim == kIdxDim && w.scores == w.upd;
         const int kc_g = kc_eligible ? idx_kchunk_rows(w.pass, stream_) : 0;
         const int64_t k_chunk = kc_g >= 32 ? (((w.score_cap / kc_g) / 1024) * 1024) : 0;
         const int kc_n = k_chunk >= g_.top_k && (k_chunk % 128 == 0) ? (int) ((pos_end + k_chunk - 1) / k_chunk) : 0;
@@ -357,7 +358,7 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
             // <= 5 k_chunks in w.go, and spill the upper k_panels slice into the dead tail of w.upd past scores +
             // kc_scr so K-chunking stays active through 1M with zero extra VRAM.
             const auto align256_b = [](size_t b) { return (std::max<size_t>(b, 16) + 255) & ~(size_t) 255; };
-            const size_t q_aligned = align256_b(idx_panel_query_bytes(nr_panel));
+            const size_t q_aligned = align256_b(idx_panel_query_bytes(nr_panel, H));
             const size_t go_bytes =
                 (size_t) w.R * (size_t) std::max<int64_t>(g_.gdp.out_cols(), (int64_t) H * g_.idx_dim) * 4u;
             const int64_t split = std::min<int64_t>(kc_n - 1, 5) * k_chunk;
@@ -373,7 +374,7 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
             auto* hi_p = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(w.upd) + hi_off);
             if (disjoint && q_aligned + lo_bytes <= go_bytes && hi_off + hi_bytes <= kc_upd_b &&
                 (((uintptr_t) q_p | (uintptr_t) lo_p | (uintptr_t) hi_p | (uintptr_t) w.qf) & 15u) == 0u) {
-                idx_panels_split(sc, (int) split, (int) pos_end, w.qf, nr_panel, q_p, lo_p, hi_p, stream_);
+                idx_panels_split(sc, (int) split, (int) pos_end, w.qf, nr_panel, q_p, lo_p, hi_p, stream_, H);
                 q_panels = q_p;
                 k_panels = lo_p;
                 k_panels_hi = hi_p;
@@ -395,9 +396,9 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
                         const int k0 = (int) ((int64_t) kc * k_chunk);
                         const int kcnt = (int) std::min<int64_t>(k_chunk, pos_end - k0);
                         const bool use_hi = k_panels_hi && k0 >= k_split;
-                        idx_panel_scores_kchunk(q_panels + (size_t) r0 * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0,
+                        idx_panel_scores_kchunk(q_panels + (size_t) r0 * q_panel_row, w.qw + (size_t) r0 * H, pos + r0,
                                                 n, g_.top_k, use_hi ? k_panels_hi : k_panels, k0, kcnt, w.scores,
-                                                k_chunk, stream_, use_hi ? (int) k_split : 0);
+                                                k_chunk, stream_, use_hi ? (int) k_split : 0, H);
                         idx_topk_kchunk(w.scores, k_chunk, pos + r0, n, g_.top_k, (int) k_chunk, kc, kc_n, kc_scr,
                                         stream_);
                     }
@@ -421,9 +422,9 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
                     // Group complete panels inside one attention launch. A declined group
                     // falls back to one ordinary pass, which always fits the score buffer.
                     const int take = g0 + gn - r0 >= 128 ? 128 : n;
-                    if (idx_panel_select(q_panels + (size_t) r0 * kIdxDim, w.qw + (size_t) r0 * H,
+                    if (idx_panel_select(q_panels + (size_t) r0 * q_panel_row, w.qw + (size_t) r0 * H,
                                          pos + r0, k_panels, take, (int) (prompt_end - nrows + r0 + take),
-                                         scores, (int) kb, selected, w.top_scr, stream_)) {
+                                         scores, (int) kb, selected, w.top_scr, stream_, H)) {
                         n = take;
                         continue;
                     }
@@ -437,8 +438,8 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
                     if (lead > 0)
                         idx_scores(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, lead, H, g_.top_k,
                                    sc, kb, scores, kb, stream_);
-                    idx_panel_scores(q_panels + (size_t) p_off * g_.idx_dim, w.qw + (size_t) p_off * H, pos + p_off,
-                                     n_panel, g_.top_k, k_panels, (int) pos_end, scores + (size_t) lead * kb, kb, stream_);
+                    idx_panel_scores(q_panels + (size_t) p_off * q_panel_row, w.qw + (size_t) p_off * H, pos + p_off,
+                                     n_panel, g_.top_k, k_panels, (int) pos_end, scores + (size_t) lead * kb, kb, stream_, H);
                     const int done = lead + n_panel;
                     if (done < n)
                         idx_scores(w.qf + (size_t) (r0 + done) * H * g_.idx_dim, w.qw + (size_t) (r0 + done) * H,

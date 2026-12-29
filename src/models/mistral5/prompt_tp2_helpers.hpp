@@ -433,10 +433,11 @@ inline bool prepare_tp_idx_panels(const Geometry& g, const Work& w, const SdsaCa
     k_panels = nullptr;
     q_panels = nullptr;
     const int n_panel = (nr / 32) * 32;
-    if (heads != 4 || g.idx_dim != kIdxDim || n_panel <= 0 || pos_end <= g.top_k || pos_end > INT32_MAX) return false;
+    if ((heads != 4 && heads != 8) || g.idx_dim != kIdxDim || n_panel <= 0 || pos_end <= g.top_k || pos_end > INT32_MAX)
+        return false;
     const size_t key_bytes = idx_panel_key_bytes((int) pos_end);
     const size_t key_aligned = align256(key_bytes);
-    const size_t q_bytes = idx_panel_query_bytes(n_panel);
+    const size_t q_bytes = idx_panel_query_bytes(n_panel, heads);
     const size_t go_bytes =
         (size_t) w.R * (size_t) std::max<int64_t>(g.gdp.out_cols(), (int64_t) heads * g.idx_dim) * 4u;
     const size_t upd_bytes = (size_t) w.R * (size_t) g.n_embd * 4u;
@@ -460,7 +461,7 @@ inline bool prepare_tp_idx_panels(const Geometry& g, const Work& w, const SdsaCa
         q_panels = nullptr;
         return false;
     }
-    idx_panels(sc, (int) pos_end, qf, n_panel, k_panels, q_panels, st);
+    idx_panels(sc, (int) pos_end, qf, n_panel, k_panels, q_panels, st, heads);
     return true;
 }
 
@@ -471,8 +472,9 @@ inline void score_idx_subrange(const Geometry& g, const SdsaCache& sc, const flo
     const int n_panel = (k_panels && q_panels && (row_off % 32 == 0)) ? (nn / 32) * 32 : 0;
     if (n_panel > 0) {
         const int live = (int) std::min<int64_t>(pos_end, pos_end - nr + row_off + n_panel);
-        idx_panel_scores(q_panels + (size_t) row_off * g.idx_dim, qw + (size_t) row_off * heads, pos + row_off,
-                         n_panel, top_k, k_panels, live, scores, kb, st);
+        const size_t q_panel_row = (size_t) (heads / 4) * (size_t) g.idx_dim;
+        idx_panel_scores(q_panels + (size_t) row_off * q_panel_row, qw + (size_t) row_off * heads, pos + row_off,
+                         n_panel, top_k, k_panels, live, scores, kb, st, heads);
     }
     if (n_panel < nn) {
         idx_scores(qf + (size_t) (row_off + n_panel) * heads * g.idx_dim, qw + (size_t) (row_off + n_panel) * heads,
@@ -512,7 +514,7 @@ inline void warm_sdsa_pf(const Mistral5Model& m, const BlockWeights& b, uint8_t*
     uint8_t* kv = take((size_t) KB * kv_row_bytes(m.kv_fmt()));
     uint8_t* idx = take((size_t) KB * kIdxRowBytes);
     uint32_t* kpan = reinterpret_cast<uint32_t*>(take(idx_panel_key_bytes((int) KB)));
-    float* qpan = reinterpret_cast<float*>(take(idx_panel_query_bytes(SR)));
+    float* qpan = reinterpret_cast<float*>(take(idx_panel_query_bytes(SR, H)));
     void* tscr = take(std::max({idx_topk_scratch_bytes(1, TK, 4 * KB), idx_topk_scratch_bytes(nine, TK, 16 * KB),
                                 idx_topk_scratch_bytes(few, TK, 4 * KB)}));
     if (cur > cap || TK >= KB) return;
@@ -525,10 +527,10 @@ inline void warm_sdsa_pf(const Mistral5Model& m, const BlockWeights& b, uint8_t*
     const SdsaCache sc{kv, idx, m.kv_fmt(), 0};
     idx_scores(qf, qw, pos, SR, H, TK, sc, KB, scores, KB, st);
     idx_scores(qf, qw, pos, 1, H, TK, sc, KB, scores, KB, st);
-    if (H == 4 && g.idx_dim == kIdxDim) {
-        idx_panels(sc, (int) KB, qf, SR, kpan, qpan, st);
-        idx_panel_scores(qpan, qw, pos, SR, TK, kpan, (int) KB, scores, KB, st);
-        idx_panel_scores(qpan, qw, pos, 32, TK, kpan, (int) KB, scores, KB, st);
+    if ((H == 4 || H == 8) && g.idx_dim == kIdxDim) {
+        idx_panels(sc, (int) KB, qf, SR, kpan, qpan, st, H);
+        idx_panel_scores(qpan, qw, pos, SR, TK, kpan, (int) KB, scores, KB, st, H);
+        idx_panel_scores(qpan, qw, pos, 32, TK, kpan, (int) KB, scores, KB, st, H);
     }
     cudaMemsetAsync(scores, 0, (size_t) SR * KB * 4, st);
     idx_topk(scores, KB, pos, 16, TK, KB, sel, nullptr, st);

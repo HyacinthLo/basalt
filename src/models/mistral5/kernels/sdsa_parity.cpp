@@ -110,10 +110,10 @@ void test_idx_scores_parity(cudaStream_t st, int kH = 4) {
     ck(cudaStreamSynchronize(st), "idx_scores wide");
     const auto h_wide = host(d_sc_wide, (size_t) n_wide * n_keys);
 
-    // Check decode rows = 1, 4, 5, 8, 16 on both packed and strided caches are bit-exact against wide.
+    // Check decode rows = 1, 2, 3, 4, 5, 8, 16 on both packed and strided caches are bit-exact against wide.
     for (int sc_mode = 0; sc_mode < 2; ++sc_mode) {
         const SdsaCache& c_use = sc_mode == 0 ? cache : strided;
-        for (int nr : {1, 4, 5, 8, 16}) {
+        for (int nr : {1, 2, 3, 4, 5, 8, 16}) {
             ck(cudaMemsetAsync(d_sc_dec, 0, (size_t) n_wide * n_keys * sizeof(float), st), "memset sc_dec");
             idx_scores(d_qf, d_qw, d_qpos, nr, kH, kTop, c_use, n_keys, d_sc_dec, n_keys, st);
             ck(cudaStreamSynchronize(st), "idx_scores dec");
@@ -690,8 +690,11 @@ int main(int argc, char** argv) {
     }
     cudaStream_t st = nullptr; ck(cudaStreamCreate(&st), "cudaStreamCreate");
     if (bench_rows) bench_rows_tc(st);
-    else if (panels_only) { test_idx_panels_parity(st); test_idx_panel_select(st, do_bench); bench_idx_panels(st); }
-    else if (panels_bench) bench_idx_panels(st);
+    else if (panels_only) {
+        test_idx_panels_parity(st); test_idx_panels_parity(st, 8);
+        test_idx_panel_select(st, do_bench); test_idx_panel_select(st, do_bench, 8);
+        bench_idx_panels(st); bench_idx_panels(st, 8);
+    } else if (panels_bench) { bench_idx_panels(st); bench_idx_panels(st, 8); }
     else if (wide_only) { test_idx_scores_wide(st, do_bench); test_idx_scores_wide(st, do_bench, 8); }
     else if (topk_only) {
         test_idx_selection(st, do_bench);
@@ -699,12 +702,13 @@ int main(int argc, char** argv) {
     } else {
         test_idx_scores_parity(st); test_idx_scores_parity(st, 8);
         test_idx_scores_depth(st, do_bench); test_idx_scores_wide(st, do_bench); test_idx_scores_wide(st, false, 8);
-        test_idx_panels_parity(st); test_idx_panel_select(st, do_bench);
+        test_idx_panels_parity(st); test_idx_panels_parity(st, 8);
+        test_idx_panel_select(st, do_bench); test_idx_panel_select(st, false, 8);
         test_idx_selection(st, do_bench);
         test_attend_and_q8_parity(st); test_attend_and_q8_parity(st, 2 * kSdsaHeadTile); test_attend_head_tiles(st);
         test_attend_h8_parity(st); test_attend_stress(st);
         test_attend_tiny_weights(st);
-        if (do_bench) { run_microbenches(st); bench_idx_topk_depth(st); bench_idx_panels(st); }
+        if (do_bench) { run_microbenches(st); bench_idx_topk_depth(st); bench_idx_panels(st); bench_idx_panels(st, 8); }
     }
     ck(cudaStreamDestroy(st), "cudaStreamDestroy");
     if (g_fail > 0) { std::printf("mistral5_sdsa_parity: %d FAILED\n", g_fail); return 1; }

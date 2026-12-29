@@ -223,12 +223,13 @@ bool PromptPath::prepare_idx_panels(const SdsaCache& c, int64_t pos_end, const f
     q_panels = nullptr;
     const Geometry& g = m_.geo();
     const int n_panel = (rows / 32) * 32;
-    if (!began_ || heads != 4 || g.idx_dim != kIdxDim || n_panel <= 0 || pos_end <= g.top_k || pos_end > INT32_MAX)
+    if (!began_ || (heads != 4 && heads != 8) || g.idx_dim != kIdxDim || n_panel <= 0 || pos_end <= g.top_k ||
+        pos_end > INT32_MAX)
         return false;
     const auto align256_b = [](size_t b) { return (std::max<size_t>(b, 16) + 255) & ~(size_t) 255; };
     const size_t key_bytes = idx_panel_key_bytes((int) pos_end);
     const size_t key_aligned = align256_b(key_bytes);
-    const size_t q_bytes = idx_panel_query_bytes(n_panel);
+    const size_t q_bytes = idx_panel_query_bytes(n_panel, heads);
     const size_t go_bytes =
         (size_t) w_->R * (size_t) std::max<int64_t>(g.gdp.out_cols(), (int64_t) heads * g.idx_dim) * 4u;
     if (key_aligned + q_bytes > go_bytes) return false;
@@ -244,7 +245,7 @@ bool PromptPath::prepare_idx_panels(const SdsaCache& c, int64_t pos_end, const f
         q_panels = nullptr;
         return false;
     }
-    idx_panels(c, (int) pos_end, qf, n_panel, k_panels, q_panels, st);
+    idx_panels(c, (int) pos_end, qf, n_panel, k_panels, q_panels, st, heads);
     return true;
 }
 

@@ -214,10 +214,11 @@ __global__ void __launch_bounds__(kScoreWarps * 32, H == 4 ? 2 : 1) idx_scores_k
     idx_scores_wide_stage<H, kStream>(qf, qw, pos, rows, top_k, idx, cs, scores, ld);
 }
 
-// Narrow (decode) stage: 16 / H rows (16 A rows of their heads) x 64 keys per block, 4 warps (16 keys/warp), 4 blocks/SM.
+// Narrow (decode) stage: 4 rows x 64 keys per block, 4 warps (16 keys/warp), 4 blocks/SM.
+// H=4 runs one 16-row MMA pass; H=8 runs two 16-row passes over the same SMEM key tile (halving HBM key traffic).
 constexpr int kDecScoreWarps = 4, kDecScoreKeys = 64, kDecWarpKeys = kDecScoreKeys / kDecScoreWarps;
 template <int H>
-constexpr int kDecScoreRows = 16 / H;
+constexpr int kDecScoreRows = 4;
 template <int H>
 __device__ void idx_scores_decode_stage(const float* __restrict__ qf, const float* __restrict__ qw,
                                         const int32_t* __restrict__ pos, int rows, int top_k,
@@ -225,6 +226,8 @@ __device__ void idx_scores_decode_stage(const float* __restrict__ qf, const floa
                                         int64_t ld, int r0, int64_t key0) {
     static_assert(H == 4 || H == 8, "4 or 8 indexer heads");
     constexpr int kRows = kDecScoreRows<H>;
+    constexpr int kPairs = H / 4;
+    constexpr int kPassRows = 16 / H;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int last = lane < kRows && r0 + lane < rows ? pos[r0 + lane] : -1;
     const int64_t s_n = (int64_t) __reduce_max_sync(0xffffffffu, last) + 1;
@@ -232,14 +235,12 @@ __device__ void idx_scores_decode_stage(const float* __restrict__ qf, const floa
     __shared__ __align__(16) uint8_t sa[kRows * H][kScoreLd];
     __shared__ __align__(16) uint8_t sb[kDecScoreKeys][kScoreLd];
     __shared__ float sks[kDecScoreKeys];
-    for (int i = threadIdx.x; i < kRows * H * (kIdxDim / 4); i += kDecScoreWarps * 32) {
+    const int active_ar = min(kRows, max(0, rows - r0)) * H;
+    for (int i = threadIdx.x; i < active_ar * (kIdxDim / 4); i += kDecScoreWarps * 32) {
         const int ar = i / (kIdxDim / 4), c = i % (kIdxDim / 4);
-        uint32_t w = 0;
-        if (r0 + ar / H < rows) {
-            const float4 v = *reinterpret_cast<const float4*>(qf + ((size_t) r0 * H + ar) * kIdxDim + 4 * c);
-            w = (uint32_t) to_e4m3(v.x) | (uint32_t) to_e4m3(v.y) << 8 | (uint32_t) to_e4m3(v.z) << 16 |
-                (uint32_t) to_e4m3(v.w) << 24;
-        }
+        const float4 v = *reinterpret_cast<const float4*>(qf + ((size_t) r0 * H + ar) * kIdxDim + 4 * c);
+        const uint32_t w = (uint32_t) to_e4m3(v.x) | (uint32_t) to_e4m3(v.y) << 8 | (uint32_t) to_e4m3(v.z) << 16 |
+                           (uint32_t) to_e4m3(v.w) << 24;
         *reinterpret_cast<uint32_t*>(&sa[ar][4 * c]) = w;
     }
     if ((((uintptr_t) idx | (uintptr_t) cs) & 15u) == 0u) {
@@ -262,40 +263,45 @@ __device__ void idx_scores_decode_stage(const float* __restrict__ qf, const floa
     __syncthreads();
     const int g = lane >> 2, t = lane & 3;
     const int wbase = warp * kDecWarpKeys;
-    float acc[kDecWarpKeys / 8][4] = {};
-#pragma unroll
-    for (int ks = 0; ks < kIdxDim / 32; ++ks) {
-        uint32_t a[4];
-        a[0] = *reinterpret_cast<const uint32_t*>(&sa[g][ks * 32 + 4 * t]);
-        a[1] = *reinterpret_cast<const uint32_t*>(&sa[g + 8][ks * 32 + 4 * t]);
-        a[2] = *reinterpret_cast<const uint32_t*>(&sa[g][ks * 32 + 16 + 4 * t]);
-        a[3] = *reinterpret_cast<const uint32_t*>(&sa[g + 8][ks * 32 + 16 + 4 * t]);
-#pragma unroll
-        for (int j = 0; j < kDecWarpKeys / 8; ++j) {
-            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sb[wbase + j * 8 + g][ks * 32 + 4 * t]);
-            const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sb[wbase + j * 8 + g][ks * 32 + 16 + 4 * t]);
-            mma_e4m3(acc[j], a, b0, b1);
-        }
-    }
-    // A row g holds head g % H of query row g / H, A row g + 8 the same head of the row 8 / H after it
     const int h = g % H;
 #pragma unroll
-    for (int half = 0; half < 2; ++half) {
-        const int r = r0 + g / H + (8 / H) * half;
-        const bool live = r < rows && (int64_t) pos[r < rows ? r : 0] + 1 > top_k;
-        const float w = live ? qw[(size_t) r * H + h] : 0.f;
-        const int64_t n = live ? (int64_t) pos[r] + 1 : 0;
+    for (int pair = 0; pair < kPairs; ++pair) {
+        if (r0 + pair * kPassRows >= rows) break;
+        const int a_off = pair * 16;
+        float acc[kDecWarpKeys / 8][4] = {};
 #pragma unroll
-        for (int j = 0; j < kDecWarpKeys / 8; ++j)
+        for (int ks = 0; ks < kIdxDim / 32; ++ks) {
+            uint32_t a[4];
+            a[0] = (a_off + g < active_ar) ? *reinterpret_cast<const uint32_t*>(&sa[a_off + g][ks * 32 + 4 * t]) : 0u;
+            a[1] = (a_off + g + 8 < active_ar) ? *reinterpret_cast<const uint32_t*>(&sa[a_off + g + 8][ks * 32 + 4 * t]) : 0u;
+            a[2] = (a_off + g < active_ar) ? *reinterpret_cast<const uint32_t*>(&sa[a_off + g][ks * 32 + 16 + 4 * t]) : 0u;
+            a[3] = (a_off + g + 8 < active_ar) ? *reinterpret_cast<const uint32_t*>(&sa[a_off + g + 8][ks * 32 + 16 + 4 * t]) : 0u;
 #pragma unroll
-            for (int e = 0; e < 2; ++e) {
-                float v = w * fmaxf(acc[j][2 * half + e], 0.0f);
-                v += __shfl_xor_sync(0xffffffffu, v, 4);
-                v += __shfl_xor_sync(0xffffffffu, v, 8);
-                if constexpr (H == 8) v += __shfl_xor_sync(0xffffffffu, v, 16);
-                const int kk = wbase + j * 8 + 2 * t + e;
-                if (h == 0 && key0 + kk < n) scores[(size_t) r * ld + key0 + kk] = v * sks[kk];
+            for (int j = 0; j < kDecWarpKeys / 8; ++j) {
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sb[wbase + j * 8 + g][ks * 32 + 4 * t]);
+                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sb[wbase + j * 8 + g][ks * 32 + 16 + 4 * t]);
+                mma_e4m3(acc[j], a, b0, b1);
             }
+        }
+        // Within a pass, A row g holds head g % H of query row g / H, and A row g + 8 holds row (8 / H) after it.
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const int r = r0 + pair * kPassRows + g / H + (8 / H) * half;
+            const bool live = r < rows && (int64_t) pos[r] + 1 > top_k;
+            const float w = live ? qw[(size_t) r * H + h] : 0.f;
+            const int64_t n = live ? (int64_t) pos[r] + 1 : 0;
+#pragma unroll
+            for (int j = 0; j < kDecWarpKeys / 8; ++j)
+#pragma unroll
+                for (int e = 0; e < 2; ++e) {
+                    float v = w * fmaxf(acc[j][2 * half + e], 0.0f);
+                    v += __shfl_xor_sync(0xffffffffu, v, 4);
+                    v += __shfl_xor_sync(0xffffffffu, v, 8);
+                    if constexpr (H == 8) v += __shfl_xor_sync(0xffffffffu, v, 16);
+                    const int kk = wbase + j * 8 + 2 * t + e;
+                    if (h == 0 && key0 + kk < n) scores[(size_t) r * ld + key0 + kk] = v * sks[kk];
+                }
+        }
     }
 }
 
