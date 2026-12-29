@@ -96,6 +96,7 @@ struct LinkTimes {
     double locked = 0, held = 0;
     void probed(double ms, double held_ms) { locked = ms, held = ms > 0 && held_ms > 0 ? std::max(ms, held_ms) : 2 * ms; }
     double& of(bool layer_locked) { return layer_locked ? locked : held; }
+    double of(bool layer_locked) const { return layer_locked ? locked : held; }
 };
 
 /// What a layer of a routed read is expected to need of the link and the pool, from the choices of the reads before: the rows
