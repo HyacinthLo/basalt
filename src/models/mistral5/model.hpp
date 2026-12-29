@@ -148,6 +148,7 @@ public:
     const float* output_norm(int rank = 0) const { return output_norm_[rank]; }
     KvFmt kv_fmt() const { return kv_; }
     bool kv_host_vmm() const { return kv_host_vmm_; }
+    bool kv_host_use_vmm() const { return kv_host_use_vmm_; }
     uint64_t kv_host_bytes() const { return kv_host_bytes_; }   ///< every slot's cells in host memory at the full context
     int device(int rank = 0) const { return rank == 0 ? device_ : dev1_; }
     const model::LoadRequest& flags() const { return flags_; }
@@ -297,6 +298,7 @@ private:
     MtpWeights mtp_w_[2];
     bool mtp_ = false;
     bool kv_host_vmm_ = false;
+    bool kv_host_use_vmm_ = false;
     int drafts_ = 0;
     std::vector<void*> dev_[2];
     uint8_t* dense_arena_ = nullptr;

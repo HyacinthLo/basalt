@@ -56,6 +56,7 @@ bool Session::check(std::string& err) {
 // (device rows) stand in for the tokens' embeddings, launched direct.
 bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err, int vhead) {
     batch_logits_ = nullptr;
+    prepare_kv_streams(pos0);
     TierExperts* ex = m_.experts();
     if (!ex->begin_window(stream_, err) || !ex->launch_peers(rows, err)) return false;
     stage(w_, tokens, rows, pos0, /*stage_fold=*/true);
@@ -276,16 +277,24 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
         mx8(w, s.idx_q, w.xln, rows, w.iq);
     }
     const float head_scale = 1.0f / (std::sqrt((float) g_.idx_dim) * std::sqrt((float) g_.idx_heads));
-    const auto keys_of_rows = [&](const SdsaCache& sc, int r0, int n) {
+    const bool use_stream = !w.prompt_rows(rows);
+    const auto keys_of_rows = [&](const SdsaCache& sc, SdsaKvStreamMap* sm, int32_t* slot_buf, int r0, int n) {
         const float* key = w.proj + (size_t) r0 * ld + k_off;
-        kv_store(key, key + g_.head_dim, ld, pos + r0, n, sc, stream_);
+        if (sm && slot_buf && use_stream && n <= kBatchCap) {
+            sdsa_kv_stream_alloc_slots(*sm, pos + r0, n, slot_buf, stream_);
+            kv_store_dual(key, key + g_.head_dim, ld, pos + r0, n, sc, sm->slots, slot_buf, sm->row_bytes, stream_);
+        } else {
+            kv_store(key, key + g_.head_dim, ld, pos + r0, n, sc, stream_);
+            if (sm) sdsa_kv_stream_invalidate_pos(*sm, pos + r0, n, stream_);
+        }
         idx_prepare(w.iq + (size_t) r0 * g_.idx_heads * g_.idx_dim, w.kw + (size_t) r0 * kwr, kwr, s.k_norm, s.k_norm_b,
                     g_.idx_eps, pos + r0, n, H, head_scale, sc, w.qf + (size_t) r0 * g_.idx_heads * g_.idx_dim,
                     w.qw + (size_t) r0 * g_.idx_heads, stream_);
     };
-    if (segs_.empty() || state == -1) keys_of_rows(c, 0, rows);
+    if (segs_.empty() || state == -1) keys_of_rows(c, kv_stream_of(state), kv_stream_slots_, 0, rows);
     else
-        for (const Seg& sg : segs_) keys_of_rows(seg_cache(sg, state), sg.row0, sg.rows);
+        for (const Seg& sg : segs_)
+            keys_of_rows(seg_cache(sg, state), sg.s->kv_stream_of(state), sg.s->kv_stream_slots_, sg.row0, sg.rows);
 }
 
 // The sparse attention of the rows' inputs `x` (positions `pos`, keys below `keys`) into `out`. In a batch window each
@@ -299,16 +308,29 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
     const bool use_q8 = !w.prompt_rows(rows);
     const size_t q8_row_bytes = (size_t) g_.n_head * (size_t) (g_.head_dim / 32) * 36;
     const bool rows_f32 = !use_q8 || touched(w, At::Out);   // an adapter's step reads the attention's rows, not their codes
-    const auto window_attend = [&](int r0, int n, const SdsaCache& sc, int64_t kb, const uint8_t* const* row_kv) {
+    const auto window_attend = [&](int r0, int n, const SdsaCache& sc, int64_t kb, const uint8_t* const* row_kv,
+                                   SdsaKvStreamMap* sm_use, bool remapped_in) {
         const float* q = w.proj + (size_t) r0 * ld;
+        SdsaCache run_sc = sc;
+        const int32_t* sel_use = w.sel;
+        bool remapped = remapped_in;
+        if (sm_use && !row_kv) {
+            sdsa_kv_stream_resolve(*sm_use, sc.kv, kv_stride(sc), pos + r0, w.sel, kv_stream_sel_, n, g_.top_k, stream_);
+            run_sc.kv = sm_use->slots;
+            run_sc.cs = sm_use->row_bytes;
+            sel_use = kv_stream_sel_;
+            remapped = true;
+        }
         if (rows_f32)
-            sdsa_attend(q, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, sc, kb, w.attn_scr, w.att + (size_t) r0 * qd, stream_, row_kv);
+            sdsa_attend(q, ld, pos + r0, sel_use, n, g_.n_head, g_.top_k, scale, run_sc, kb, w.attn_scr,
+                        w.att + (size_t) r0 * qd, stream_, row_kv, remapped);
         else
-            sdsa_attend_q8_1(q, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, sc, kb, w.attn_scr,
-                             static_cast<uint8_t*>(w.xq) + (size_t) r0 * q8_row_bytes, stream_, row_kv);
+            sdsa_attend_q8_1(q, ld, pos + r0, sel_use, n, g_.n_head, g_.top_k, scale, run_sc, kb, w.attn_scr,
+                             static_cast<uint8_t*>(w.xq) + (size_t) r0 * q8_row_bytes, stream_, row_kv, remapped);
     };
     float* att = w.att;
     const auto attend = [&](const SdsaCache& sc, int row0, int nrows, int64_t kb) {
+        SdsaKvStreamMap* const sm = segs_.empty() ? kv_stream_of(state) : nullptr;
         uint32_t* k_panels = nullptr;
         uint32_t* k_panels_hi = nullptr;
         int64_t k_split = 0;
@@ -340,15 +362,38 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
         }
         const int nr_panel = (nrows / 32) * 32;
         SdsaCache att_sc = sc;
+        bool staged_kv = false;
         if (!use_q8 && m_.kv_host_vmm() && kb > 0) {
             const int64_t stage_kb = prompt_->kv_chunk_end() > 0 ? std::min(kb, prompt_->kv_chunk_end()) : kb;
             const int64_t pass_kb = prompt_->kv_pass_end() > 0 ? std::max(stage_kb, prompt_->kv_pass_end()) : stage_kb;
             if (uint8_t* stg = prompt_->stage_kv_begin(state, sc.kv, stage_kb, pass_kb, kv_row_bytes(sc.fmt), stream_)) {
                 att_sc.kv = stg;
                 att_sc.cs = (int64_t) kv_row_bytes(sc.fmt);
+                staged_kv = true;
             }
         }
-        const int limit = (int) std::max<int64_t>(1, std::min<int64_t>(w.pass, w.score_cap / std::max<int64_t>(kb, 1)));
+        const auto attend_prompt_rows = [&](int g0, int gn) {
+            prompt_->stage_kv_wait(stream_);
+            if (staged_kv || !sm) {
+                sdsa_attend_rows(w.proj + (size_t) g0 * ld, ld, pos + g0, w.sel, gn, g_.n_head, g_.top_k, scale, att_sc,
+                                 att + (size_t) g0 * qd, stream_);
+                return;
+            }
+            SdsaCache gpu_sc = sc;
+            gpu_sc.kv = sm->slots;
+            gpu_sc.cs = sm->row_bytes;
+            const int step = std::min(kv_stream_sel_rows_, std::max(1, sm->n_slots / std::max(1, g_.top_k)));
+            for (int off = 0; off < gn; off += step) {
+                const int rn = std::min(step, gn - off);
+                sdsa_kv_stream_resolve(*sm, sc.kv, kv_stride(sc), pos + g0 + off, w.sel + (size_t) off * g_.top_k,
+                                       kv_stream_sel_, rn, g_.top_k, stream_);
+                sdsa_attend_rows(w.proj + (size_t) (g0 + off) * ld, ld, pos + g0 + off, kv_stream_sel_, rn, g_.n_head,
+                                 g_.top_k, scale, gpu_sc, att + (size_t) (g0 + off) * qd, stream_, true);
+            }
+        };
+        int limit = (int) std::max<int64_t>(1, std::min<int64_t>(w.pass, w.score_cap / std::max<int64_t>(kb, 1)));
+        if (use_q8 && sm)
+            limit = std::min(limit, std::min(kv_stream_sel_rows_, std::max(1, sm->n_slots / std::max(1, g_.top_k))));
         const int pass = screen ? 32 : !use_q8 && nrows > limit ? sdsa_pass_rows(limit, stream_, g_.n_head, sc.fmt) : limit;
         // A prompt chunk's passes pick into w.sel side by side (it holds w.pass rows) and one attention takes the group: a
         // launch of one pass's rows (few of them deep into a long prompt) leaves most of the card idle.
@@ -417,9 +462,7 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
                     idx_topk_kchunk_merge(pos + r0, n, g_.top_k, (int) k_chunk, kc_n,
                                           w.sel + (size_t) (r0 - g0) * g_.top_k, kc_scr, stream_);
                 }
-                prompt_->stage_kv_wait(stream_);
-                sdsa_attend_rows(w.proj + (size_t) g0 * ld, ld, pos + g0, w.sel, gn, g_.n_head, g_.top_k, scale, att_sc,
-                                 att + (size_t) g0 * qd, stream_);
+                attend_prompt_rows(g0, gn);
             }
             if (k_panels_hi) { k_panels = nullptr; q_panels = nullptr; }   // tail rows fall back safely to idx_scores
             start_row = nr_panel;
@@ -462,13 +505,9 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
                                kb, scores, kb, stream_);
                 }
                 idx_topk(scores, kb, pos + r0, n, g_.top_k, kb, selected, w.top_scr, stream_);
-                if (use_q8) window_attend(r0, n, sc, kb, nullptr);
+                if (use_q8) window_attend(r0, n, sc, kb, nullptr, sm, false);
             }
-            if (!use_q8) {   // a prompt chunk: a block per row, no chunk scratch
-                prompt_->stage_kv_wait(stream_);
-                sdsa_attend_rows(w.proj + (size_t) g0 * ld, ld, pos + g0, w.sel, gn, g_.n_head, g_.top_k, scale, att_sc,
-                                 att + (size_t) g0 * qd, stream_);
-            }
+            if (!use_q8) attend_prompt_rows(g0, gn);   // a prompt chunk: a block per row, no chunk scratch
         }
     };
     if (segs_.empty() || state == -1) {
@@ -479,13 +518,27 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
         IdxSeg index[kBatchCap];
         int count = 0;
         int64_t most = 1;
+        bool all_stream = true;
         for (const Seg& sg : segs_) {
             index[count++] = {&seg_cache(sg, state), sg.row0, sg.rows, sg.keys};
             most = std::max(most, sg.keys);
+            const SdsaKvStreamMap* sm = sg.s->kv_stream_of(state);
+            if (!sm || sg.rows > std::max(1, sm->n_slots / std::max(1, g_.top_k))) all_stream = false;
         }
         idx_select_segs(w.qf, w.qw, pos, index, count, H, g_.top_k, w.scores, w.score_cap, w.sel, w.top_scr, stream_);
+        if (all_stream) {
+            for (const Seg& sg : segs_) {
+                const SdsaCache& sc = seg_cache(sg, state);
+                SdsaKvStreamMap* sm = sg.s->kv_stream_of(state);
+                int32_t* seg_sel = w.sel + (size_t) sg.row0 * g_.top_k;
+                sdsa_kv_stream_resolve(*sm, sc.kv, kv_stride(sc), pos + sg.row0, seg_sel, seg_sel, sg.rows, g_.top_k,
+                                       stream_);
+            }
+        }
         const SdsaCache& c0 = seg_cache(segs_[0], state);
-        window_attend(0, rows, c0, most, m_.batch().row_kv + (size_t) (state == kMtpState ? g_.sdsa_layers() : state) * kBatchCap);
+        window_attend(0, rows, c0, most,
+                      m_.batch().row_kv + (size_t) (state == kMtpState ? g_.sdsa_layers() : state) * kBatchCap,
+                      nullptr, all_stream);
     }
     mx8(w, s.out, rows_f32 ? att : nullptr, rows, out);
     adapt(w, {{At::Out, out}}, g_.n_embd, att, rows, w.ad_z);

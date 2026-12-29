@@ -53,31 +53,41 @@ __device__ __forceinline__ float from_e4m3(uint8_t c) {
     return (float) v;
 }
 
-__device__ float fp8_group(const float (&x)[4], uint8_t* codes, int lane) {
+__device__ float fp8_group(const float (&x)[4], uint8_t* codes, int lane, uint8_t* codes2 = nullptr) {
     float a = 0.f;
 #pragma unroll
     for (int i = 0; i < 4; ++i) a = fmaxf(a, fabsf(x[i]));
     const float s = pow2_scale(warp_max(a));
     const float inv = s == 0.0f ? 0.0f : 1.0f / s;
 #pragma unroll
-    for (int i = 0; i < 4; ++i) codes[lane + 32 * i] = to_e4m3(x[i] * inv);
+    for (int i = 0; i < 4; ++i) {
+        const uint8_t c = to_e4m3(x[i] * inv);
+        codes[lane + 32 * i] = c;
+        if (codes2) codes2[lane + 32 * i] = c;
+    }
     return s;
 }
 
-__device__ float int8_group(const float (&x)[4], uint8_t* codes, int lane) {
+__device__ float int8_group(const float (&x)[4], uint8_t* codes, int lane, uint8_t* codes2 = nullptr) {
     float a = 0.f;
 #pragma unroll
     for (int i = 0; i < 4; ++i) a = fmaxf(a, fabsf(x[i]));
     const float s = warp_max(a) / 127.0f;
     const float inv = s == 0.0f ? 0.0f : 1.0f / s;
 #pragma unroll
-    for (int i = 0; i < 4; ++i) codes[lane + 32 * i] = (uint8_t) (int8_t) fmaxf(-127.0f, fminf(127.0f, rintf(x[i] * inv)));
+    for (int i = 0; i < 4; ++i) {
+        const uint8_t c = (uint8_t) (int8_t) fmaxf(-127.0f, fminf(127.0f, rintf(x[i] * inv)));
+        codes[lane + 32 * i] = c;
+        if (codes2) codes2[lane + 32 * i] = c;
+    }
     return s;
 }
 
-// A warp per (row, group of 128): groups 0, 1 the key's, 2, 3 the value's.
+// A warp per (row, group of 128): groups 0, 1 the key's, 2, 3 the value's. When slot_kv != nullptr and slots[r] >= 0,
+// mirrors the identical quantized bytes + scales into slot_kv + slots[r] * slot_cs (zero PCIe readback).
 __device__ void kv_store_stage(const float* __restrict__ k, const float* __restrict__ v, int64_t ld,
-                               const int32_t* __restrict__ pos, uint8_t* __restrict__ cache, int64_t cs, int fmt) {
+                               const int32_t* __restrict__ pos, uint8_t* __restrict__ cache, int64_t cs, int fmt,
+                               uint8_t* __restrict__ slot_kv, const int32_t* __restrict__ slots, int64_t slot_cs) {
     const int r = blockIdx.x, g = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const float* src = (g < 2 ? k : v) + (size_t) r * ld + (g & 1) * 128;
     float x[4];
@@ -85,23 +95,33 @@ __device__ void kv_store_stage(const float* __restrict__ k, const float* __restr
     for (int i = 0; i < 4; ++i) x[i] = src[lane + 32 * i];
     const KvFmt f = (KvFmt) fmt;
     uint8_t* row = cache + (size_t) pos[r] * cs;
+    const int32_t sl = (slot_kv && slots) ? slots[r] : -1;
+    uint8_t* srow = sl >= 0 ? (slot_kv + (size_t) sl * slot_cs) : nullptr;
     if (f == KvFmt::Bf16) {
         uint16_t* b = reinterpret_cast<uint16_t*>(row) + g * 128;
+        uint16_t* sb = srow ? (reinterpret_cast<uint16_t*>(srow) + g * 128) : nullptr;
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const uint32_t u = __float_as_uint(x[i]);
-            b[lane + 32 * i] = (uint16_t) ((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+            const uint16_t bf = (uint16_t) ((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+            b[lane + 32 * i] = bf;
+            if (sb) sb[lane + 32 * i] = bf;
         }
         return;
     }
-    const float s = f == KvFmt::Fp8 ? fp8_group(x, row + g * 128, lane) : int8_group(x, row + g * 128, lane);
-    if (lane == 0) reinterpret_cast<float*>(row + 2 * kSdsaHeadDim)[g] = s;
+    uint8_t* sc = srow ? (srow + g * 128) : nullptr;
+    const float s = f == KvFmt::Fp8 ? fp8_group(x, row + g * 128, lane, sc) : int8_group(x, row + g * 128, lane, sc);
+    if (lane == 0) {
+        reinterpret_cast<float*>(row + 2 * kSdsaHeadDim)[g] = s;
+        if (srow) reinterpret_cast<float*>(srow + 2 * kSdsaHeadDim)[g] = s;
+    }
 }
 
 __global__ void kv_store_kernel(const float* __restrict__ k, const float* __restrict__ v, int64_t ld,
-                                const int32_t* __restrict__ pos, uint8_t* __restrict__ cache, int64_t cs, int fmt) {
+                                const int32_t* __restrict__ pos, uint8_t* __restrict__ cache, int64_t cs, int fmt,
+                                uint8_t* __restrict__ slot_kv, const int32_t* __restrict__ slots, int64_t slot_cs) {
     bk::pdl_wait();
-    kv_store_stage(k, v, ld, pos, cache, cs, fmt);
+    kv_store_stage(k, v, ld, pos, cache, cs, fmt, slot_kv, slots, slot_cs);
 }
 
 // Block per row: warp 0 the key's layernorm and codes, warps 1.. a head's q codes and weight each.
@@ -328,11 +348,11 @@ __global__ void __launch_bounds__(kAttnThreads, 2) attend_kernel(
     const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos, const int32_t* __restrict__ sel,
     int heads, int top_k, float scale, const uint8_t* __restrict__ cache0,
     const uint8_t* const* __restrict__ row_cache, int64_t cs, int chunks, Part* __restrict__ parts,
-    float* __restrict__ outs, int r0) {
+    float* __restrict__ outs, int r0, bool sel_remapped = false) {
     bk::pdl_wait();
     const uint8_t* __restrict__ cache = row_cache ? row_cache[r0 + (TILED ? blockIdx.z : blockIdx.y)] : cache0;
     attend_tiles_stage<F, false, MAX_H, TILED>(q, ld_q, pos, sel, heads, top_k, scale, cache, (size_t) cs, chunks, parts,
-                                               outs, nullptr, r0);
+                                               outs, nullptr, r0, sel_remapped);
 }
 
 constexpr int kRowBlocksPerSm = 2;
@@ -340,15 +360,17 @@ constexpr int kRowBlocksPerSm = 2;
 template <KvFmt F, int MAX_H = kSdsaHeadTile, bool TILED = false>
 __global__ void __launch_bounds__(kAttnThreads, kRowBlocksPerSm) attend_rows_kernel(
     const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos, const int32_t* __restrict__ sel,
-    int heads, int top_k, float scale, const uint8_t* __restrict__ cache, int64_t cs, float* __restrict__ out, int r0) {
+    int heads, int top_k, float scale, const uint8_t* __restrict__ cache, int64_t cs, float* __restrict__ out, int r0,
+    bool sel_remapped = false) {
     attend_tiles_stage<F, true, MAX_H, TILED>(q, ld_q, pos, sel, heads, top_k, scale, cache, (size_t) cs, 1, nullptr,
-                                              nullptr, out, r0);
+                                              nullptr, out, r0, sel_remapped);
 }
 
 template <KvFmt F, int MAX_H = kSdsaHeadTile, bool TILED = false>
 __global__ void __launch_bounds__(kAttnThreads, 2) attend_rows_small_kernel(
     const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos, const int32_t* __restrict__ sel,
-    int heads, int top_k, float scale, const uint8_t* __restrict__ cache, int64_t cs, float* __restrict__ out, int r0) {
+    int heads, int top_k, float scale, const uint8_t* __restrict__ cache, int64_t cs, float* __restrict__ out, int r0,
+    bool sel_remapped = false) {
     const int r = r0 + (int) (TILED ? blockIdx.y : blockIdx.x);
     const int32_t n = pos[r] + 1;
     const int32_t nk = n > top_k ? top_k : n;
@@ -361,21 +383,22 @@ __global__ void __launch_bounds__(kAttnThreads, 2) attend_rows_small_kernel(
         if (nk > kAttnChunk) return;
     }
     attend_tiles_stage<F, true, MAX_H, TILED>(q, ld_q, pos, sel, heads, top_k, scale, cache, (size_t) cs, 1, nullptr,
-                                              nullptr, out, r0);
+                                              nullptr, out, r0, sel_remapped);
 }
 
 template <KvFmt F, int MAX_H, bool TILED = false>
 void launch_attend_rows_tc(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads,
-                           int top_k, float scale, const uint8_t* kv, int64_t cs, float* out, cudaStream_t st) {
+                           int top_k, float scale, const uint8_t* kv, int64_t cs, float* out, cudaStream_t st,
+                           bool sel_remapped = false) {
     static_assert(kAttnChunk == 64, "sdsa_attend_tc threshold must match kAttnChunk");
-    launch_attend_rows_tc_only<F, MAX_H, TILED>(q, ld_q, pos, sel, rows, heads, top_k, scale, kv, cs, out, st);
+    launch_attend_rows_tc_only<F, MAX_H, TILED>(q, ld_q, pos, sel, rows, heads, top_k, scale, kv, cs, out, st, sel_remapped);
     constexpr int kMaxGridY = 65535;
     const unsigned tiles = TILED ? (unsigned) head_tiles(heads, MAX_H) : 1u;
     for (int r0 = 0; r0 < rows; r0 += TILED ? kMaxGridY : rows) {
         const int n = TILED ? std::min(kMaxGridY, rows - r0) : rows;
         const dim3 grid = TILED ? dim3(tiles, (unsigned) n) : dim3((unsigned) n, 1u);
         attend_rows_small_kernel<F, MAX_H, TILED><<<grid, kAttnThreads, 0, st>>>(q, ld_q, pos, sel, heads, top_k, scale,
-                                                                                 kv, cs, out, r0);
+                                                                                 kv, cs, out, r0, sel_remapped);
     }
 }
 
@@ -447,7 +470,7 @@ int top_chunks(int rows, int top_k, int64_t max_keys, cudaStream_t stream) {
 template <bool Q8>
 void launch_sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads,
                         int top_k, float scale, const SdsaCache& c, int64_t max_keys, void* scratch, float* out,
-                        bk::Q81Fm* out_q8, void* stream, const uint8_t* const* row_kv) {
+                        bk::Q81Fm* out_q8, void* stream, const uint8_t* const* row_kv, bool sel_remapped) {
     if (rows <= 0) return;
     if (heads > kSdsaMaxHeads) basalt::throw_runtime("mistral5 sdsa_attend: too many heads");
     const int chunks = attn_chunks(top_k, max_keys);
@@ -464,7 +487,7 @@ void launch_sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const 
                                  : dim3((unsigned) chunks, (unsigned) n, 1u);
         const auto attend = [&](auto kernel) {
             bk::launch_pdl(kernel, agrid, dim3(kAttnThreads), 0, st, q, ld_q, pos, sel, heads, top_k, scale, c.kv, row_kv, cs,
-                           chunks, parts, outs, r0);
+                           chunks, parts, outs, r0, sel_remapped);
         };
         switch (c.fmt) {
             case KvFmt::Fp8:
@@ -495,8 +518,16 @@ void launch_sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const 
 void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c, void* stream) {
     if (rows <= 0) return;
     bk::launch_pdl(kv_store_kernel, dim3(rows), dim3(128), 0, (cudaStream_t) stream, k, v, ld, pos, c.kv, kv_stride(c),
-                   (int) c.fmt);
+                   (int) c.fmt, (uint8_t*) nullptr, (const int32_t*) nullptr, (int64_t) 0);
     check("kv_store");
+}
+
+void kv_store_dual(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c,
+                   uint8_t* slot_kv, const int32_t* slots, int64_t slot_cs, void* stream) {
+    if (rows <= 0) return;
+    bk::launch_pdl(kv_store_kernel, dim3(rows), dim3(128), 0, (cudaStream_t) stream, k, v, ld, pos, c.kv, kv_stride(c),
+                   (int) c.fmt, slot_kv, slots, slot_cs);
+    check("kv_store_dual");
 }
 
 void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_norm, const float* k_bias, float eps,
@@ -675,7 +706,7 @@ int sdsa_pass_rows(int limit, void* stream, int heads, KvFmt fmt, bool decouple_
 }
 
 void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
-                      float scale, const SdsaCache& c, float* out, void* stream) {
+                      float scale, const SdsaCache& c, float* out, void* stream, bool sel_remapped) {
     if (rows <= 0) return;
     if (heads > kSdsaMaxHeads) basalt::throw_runtime("mistral5 sdsa_attend_rows: too many heads");
     const cudaStream_t st = (cudaStream_t) stream;
@@ -683,21 +714,21 @@ void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const in
     const bool h8 = heads <= 8, tiled = heads > kSdsaHeadTile;   // more heads than a tile: a block a row and tile
     switch (c.fmt) {
         case KvFmt::Fp8:
-            if (h8) launch_attend_rows_tc<KvFmt::Fp8, 8>(q, ld_q, pos, sel, rows, heads, top_k, scale, c.kv, cs, out, st);
+            if (h8) launch_attend_rows_tc<KvFmt::Fp8, 8>(q, ld_q, pos, sel, rows, heads, top_k, scale, c.kv, cs, out, st, sel_remapped);
             else if (tiled)
-                launch_attend_rows_tc<KvFmt::Fp8, kSdsaHeadTile, true>(q, ld_q, pos, sel, rows, heads, top_k, scale, c.kv, cs, out, st);
-            else launch_attend_rows_tc<KvFmt::Fp8, kSdsaHeadTile>(q, ld_q, pos, sel, rows, heads, top_k, scale, c.kv, cs, out, st);
+                launch_attend_rows_tc<KvFmt::Fp8, kSdsaHeadTile, true>(q, ld_q, pos, sel, rows, heads, top_k, scale, c.kv, cs, out, st, sel_remapped);
+            else launch_attend_rows_tc<KvFmt::Fp8, kSdsaHeadTile>(q, ld_q, pos, sel, rows, heads, top_k, scale, c.kv, cs, out, st, sel_remapped);
             break;
         case KvFmt::Int8:
-            if (h8) launch_attend_rows_tc<KvFmt::Int8, 8>(q, ld_q, pos, sel, rows, heads, top_k, scale, c.kv, cs, out, st);
+            if (h8) launch_attend_rows_tc<KvFmt::Int8, 8>(q, ld_q, pos, sel, rows, heads, top_k, scale, c.kv, cs, out, st, sel_remapped);
             else if (tiled)
-                launch_attend_rows_tc<KvFmt::Int8, kSdsaHeadTile, true>(q, ld_q, pos, sel, rows, heads, top_k, scale, c.kv, cs, out, st);
-            else launch_attend_rows_tc<KvFmt::Int8, kSdsaHeadTile>(q, ld_q, pos, sel, rows, heads, top_k, scale, c.kv, cs, out, st);
+                launch_attend_rows_tc<KvFmt::Int8, kSdsaHeadTile, true>(q, ld_q, pos, sel, rows, heads, top_k, scale, c.kv, cs, out, st, sel_remapped);
+            else launch_attend_rows_tc<KvFmt::Int8, kSdsaHeadTile>(q, ld_q, pos, sel, rows, heads, top_k, scale, c.kv, cs, out, st, sel_remapped);
             break;
         case KvFmt::Bf16:
             if (h8)
                 attend_rows_kernel<KvFmt::Bf16, 8><<<(unsigned) rows, kAttnThreads, 0, st>>>(q, ld_q, pos, sel, heads,
-                                                                                             top_k, scale, c.kv, cs, out, 0);
+                                                                                             top_k, scale, c.kv, cs, out, 0, sel_remapped);
             else if (tiled) {
                 constexpr int kMaxGridY = 65535;
                 const unsigned tiles = (unsigned) head_tiles(heads, kSdsaHeadTile);
@@ -705,11 +736,11 @@ void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const in
                     const int n = std::min(kMaxGridY, rows - r0);
                     attend_rows_kernel<KvFmt::Bf16, kSdsaHeadTile, true>
                         <<<dim3(tiles, (unsigned) n), kAttnThreads, 0, st>>>(q, ld_q, pos, sel, heads, top_k, scale,
-                                                                              c.kv, cs, out, r0);
+                                                                              c.kv, cs, out, r0, sel_remapped);
                 }
             } else
                 attend_rows_kernel<KvFmt::Bf16, kSdsaHeadTile><<<(unsigned) rows, kAttnThreads, 0, st>>>(
-                    q, ld_q, pos, sel, heads, top_k, scale, c.kv, cs, out, 0);
+                    q, ld_q, pos, sel, heads, top_k, scale, c.kv, cs, out, 0, sel_remapped);
             break;
     }
     check("sdsa_attend_rows");
@@ -717,16 +748,16 @@ void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const in
 
 void sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
                  float scale, const SdsaCache& c, int64_t max_keys, void* scratch, float* out, void* stream,
-                 const uint8_t* const* row_kv) {
+                 const uint8_t* const* row_kv, bool sel_remapped) {
     launch_sdsa_attend<false>(q, ld_q, pos, sel, rows, heads, top_k, scale, c, max_keys, scratch, out, nullptr, stream,
-                              row_kv);
+                              row_kv, sel_remapped);
 }
 
 void sdsa_attend_q8_1(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
                       float scale, const SdsaCache& c, int64_t max_keys, void* scratch, void* out_q8, void* stream,
-                      const uint8_t* const* row_kv) {
+                      const uint8_t* const* row_kv, bool sel_remapped) {
     launch_sdsa_attend<true>(q, ld_q, pos, sel, rows, heads, top_k, scale, c, max_keys, scratch, nullptr,
-                             static_cast<bk::Q81Fm*>(out_q8), stream, row_kv);
+                             static_cast<bk::Q81Fm*>(out_q8), stream, row_kv, sel_remapped);
 }
 
 #include "sdsa_kchunk.cuh"

@@ -17,6 +17,7 @@
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
+#include "basalt/models/mistral5/kv_stream.hpp"
 #include "basalt/adapter/apply.hpp"
 #include "basalt/platform/clock.hpp"
 #include "models/mistral5/draft_batch_collect.hpp"
@@ -535,8 +536,18 @@ private:
     uint8_t* cells_ = nullptr;                // the KV cells' range: position p's at cells_ + p * cs_
     int64_t idx_cs_ = 0;                      // optional split indexer cell stride (0 when interleaved in cells_)
     uint8_t* idx_cells_ = nullptr;            // optional split indexer cells' range in VRAM
-    std::vector<uint8_t*> kv_layers_;         // per-layer contiguous KV ranges in host NUMA VMM
+    std::vector<uint8_t*> kv_layers_;         // per-layer contiguous KV ranges in host RAM (host VMM or mapped pinned)
     std::vector<int64_t> kv_layer_cs_;        // per-layer KV row stride in bytes
+    std::vector<SdsaKvStreamMap> kv_streams_; // per-layer GPU CLOCK slot cache when host-resident KV is active
+    int32_t* kv_stream_sel_ = nullptr;        // device [kv_stream_sel_rows_ * top_k] remapped slot indices
+    int32_t* kv_stream_slots_ = nullptr;      // device [kBatchCap] allocated slots for kv_store_dual
+    int kv_stream_sel_rows_ = 0;
+    bool kv_stream_dirty_ = false;            // warm-seed recent tail before first decode after prefill/restore
+    bool kv_stream_needs_reset_ = false;      // deferred reset requested from lock-held idle reclaim
+    SdsaKvStreamMap* kv_stream_of(int state);
+    void reset_kv_streams();
+    void invalidate_kv_streams_from(int64_t pos);
+    void prepare_kv_streams(int64_t pos);
     std::vector<SdsaCache> caches_;           // [sparse attention layer]
     SdsaCache mtp_cache_;
     // the DeltaProduct states: kept ([layer][heads][V][K]), a window's after its last row, its convolution histories

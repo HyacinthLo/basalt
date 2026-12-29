@@ -105,6 +105,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
                 throw std::runtime_error("cannot enqueue prompt progress");
             drain.queued = true;
         };
+        if (kv_stream_needs_reset_) reset_kv_streams();
         if (!grouped) prompt_->set_kv_pass(pos0 + rows);
         if (S == 1) {
             prompt_->set_kv_chunk(pos0 + rows);
@@ -158,6 +159,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             mtp_next_ = p0 + n - 1;
         }
         prompt_->use(0);
+        if (!kv_streams_.empty()) kv_stream_dirty_ = true;
     } catch (const std::exception& e) {
         if (join_pending_) {
             cudaStreamSynchronize(side_);

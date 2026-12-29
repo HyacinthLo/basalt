@@ -304,6 +304,10 @@ constexpr int64_t idx_stride(const SdsaCache& c) { return c.idx_cs ? c.idx_cs : 
 
 /// The rows' keys and values (k, v: 256 values each at row r * ld) into their positions' cache rows.
 void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c, void* stream);
+/// Identical to kv_store, while simultaneously mirroring each quantized row into GPU VRAM slot `slots[r]` (stride
+/// `slot_cs`) of a host-resident SdsaKvStream cache (bit-identical, zero PCIe readback).
+void kv_store_dual(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c,
+                   uint8_t* slot_kv, const int32_t* slots, int64_t slot_cs, void* stream);
 
 /// The indexer's inputs of the rows: k = layernorm(kw[r][0..128)) (weights, biases, eps) to the positions' indexer rows;
 /// q (rows of `heads` x kIdxDim, from the q product) rounded per (row, head) to E4M3 with a power-of-two scale into qf
@@ -381,11 +385,11 @@ size_t attn_scratch_bytes(int rows, int heads, int top_k, int64_t max_keys);
 /// row_kv[r] (c's format and stride), not at c.kv: the rows of several conversations in one launch, each as alone.
 void sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
                  float scale, const SdsaCache& c, int64_t max_keys, void* scratch, float* out, void* stream,
-                 const uint8_t* const* row_kv = nullptr);
+                 const uint8_t* const* row_kv = nullptr, bool sel_remapped = false);
 /// sdsa_attend writing its output directly as q8_1 blocks into out_q8 (bit-identical to native_quantize_q8_1 of out).
 void sdsa_attend_q8_1(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
                       float scale, const SdsaCache& c, int64_t max_keys, void* scratch, void* out_q8, void* stream,
-                      const uint8_t* const* row_kv = nullptr);
+                      const uint8_t* const* row_kv = nullptr, bool sel_remapped = false);
 /// Row count for a full prompt pass within `limit`, leaving the last pass its remaining rows. When `decouple_scores`
 /// is true (outer attend loop over pre-scored `w.sel`), snaps cleanly to a full GPU wave of `sdsa_attend_rows`.
 int sdsa_pass_rows(int limit, void* stream, int heads = kSdsaHeadTile, KvFmt fmt = KvFmt::Bf16,
@@ -393,7 +397,7 @@ int sdsa_pass_rows(int limit, void* stream, int heads = kSdsaHeadTile, KvFmt fmt
 /// The same attention for a prompt chunk's rows: a block per row over all its keys in one online softmax (the same tiles,
 /// no chunk split), no scratch.
 void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
-                      float scale, const SdsaCache& c, float* out, void* stream);
+                      float scale, const SdsaCache& c, float* out, void* stream, bool sel_remapped = false);
 
 // ---- [vision] the image encoder's glue (its products run on cuBLAS). Rows are patches in raster order of the patch grid.
 

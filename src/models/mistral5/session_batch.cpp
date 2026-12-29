@@ -36,6 +36,7 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
     stale_ = true;   // until the window is in (batch_end)
     cells_valid_ = std::min(cells_valid_, r.pos);
     if (!settle(r.pos, err)) return false;
+    prepare_kv_streams(r.pos);
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     return true;
 }
@@ -87,11 +88,24 @@ void Session::stage_row_kv(int slot, bool mtp) {
     BatchScratch& b = m_.batch();
     const int L = g_.sdsa_layers() + 1;
     const uint8_t** h = b.row_kv_h + (size_t) slot * L * kBatchCap;
+    bool all_stream = !segs_.empty();
+    const int probe_state = mtp ? kMtpState : 0;
+    for (const Seg& sg : segs_) {
+        const SdsaKvStreamMap* sm = sg.s->kv_stream_of(probe_state);
+        if (!sm || sg.rows > std::max(1, sm->n_slots / std::max(1, g_.top_k))) {
+            all_stream = false;
+            break;
+        }
+    }
     for (const Seg& sg : segs_)
         for (int r = sg.row0; r < sg.row0 + sg.rows; ++r) {
-            if (mtp) h[(size_t) (L - 1) * kBatchCap + r] = sg.s->mtp_cache_.kv;
+            if (mtp)
+                h[(size_t) (L - 1) * kBatchCap + r] =
+                    all_stream ? sg.s->kv_stream_of(kMtpState)->slots : sg.s->mtp_cache_.kv;
             else
-                for (int l = 0; l + 1 < L; ++l) h[(size_t) l * kBatchCap + r] = sg.s->caches_[(size_t) l].kv;
+                for (int l = 0; l + 1 < L; ++l)
+                    h[(size_t) l * kBatchCap + r] =
+                        all_stream ? sg.s->kv_stream_of(l)->slots : sg.s->caches_[(size_t) l].kv;
         }
     const size_t first = mtp ? (size_t) (L - 1) * kBatchCap : 0, n = mtp ? kBatchCap : (size_t) (L - 1) * kBatchCap;
     cudaMemcpyAsync(b.row_kv + first, h + first, n * sizeof(void*), cudaMemcpyHostToDevice, stream_);

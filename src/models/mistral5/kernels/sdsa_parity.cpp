@@ -3,6 +3,7 @@
 // radix top-k.
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
+#include "basalt/models/mistral5/kv_stream.hpp"
 
 #include <cuda_runtime.h>
 
@@ -676,6 +677,7 @@ void test_attend_stress(cudaStream_t st) {
 #include "sdsa_parity_panels.inc"
 #include "sdsa_parity_tiny.inc"
 #include "sdsa_parity_segs.inc"
+#include "sdsa_parity_stream.inc"
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -708,6 +710,7 @@ int main(int argc, char** argv) {
         test_attend_and_q8_parity(st); test_attend_and_q8_parity(st, 2 * kSdsaHeadTile); test_attend_head_tiles(st);
         test_attend_h8_parity(st); test_attend_stress(st);
         test_attend_tiny_weights(st);
+        test_sdsa_kv_stream(st);
         if (do_bench) { run_microbenches(st); bench_idx_topk_depth(st); bench_idx_panels(st); bench_idx_panels(st, 8); }
     }
     ck(cudaStreamDestroy(st), "cudaStreamDestroy");

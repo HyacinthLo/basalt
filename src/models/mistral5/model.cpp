@@ -89,13 +89,23 @@ std::string tensor_unsupported(const Pack& p) {
     return "";
 }
 
+bool can_map_host_kv(int slots) {
+    if (slots > 1) return false;
+    int dev = 0, can = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&can, cudaDevAttrCanMapHostMemory, dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return can != 0;
+}
+
 Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t context, const model::LoadRequest& req,
                   const std::vector<ExpertLayer>& layers, uint64_t free_b) {
     Sizing z;
     z.slots = std::max(1, req.sessions);
     z.batch_rows = z.slots > 1 ? std::max(kRows, model::batch_window_rows(z.slots, drafts + 1, kBatchCap)) : 0;
     z.verify_rows = verify_window_rows(req, drafts);
-    const bool kv_host_vmm = req.kv_host_vmm && core::vmm::host_granularity() > 0;
+    const bool kv_host_vmm = req.kv_host_vmm && (core::vmm::host_granularity() > 0 || can_map_host_kv(z.slots));
     const uint64_t full_row = cell_bytes(g, kv, mtp);
     const uint64_t idx_row = (uint64_t) (g.sdsa_layers() + (mtp ? 1 : 0)) * ((kIdxRowBytes + 15ull) & ~15ull);
     const uint64_t vram_row = kv_host_vmm ? idx_row : full_row;
@@ -117,7 +127,11 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
     const uint64_t all_states = (uint64_t) z.slots * state + state_slack;
     z.pool = z.cells + all_states;
     const uint64_t need_states = kv_host_vmm ? all_states : core::policy::slot_state_room(state, z.slots, req.diag_tier_frozen);
-    z.need = z.cells + need_states + batch_bytes(g, z.batch_rows, z.verify_rows, context) + kModuleRoom;
+    const uint64_t stream_vram =
+        kv_host_vmm ? (uint64_t) z.slots * sdsa_kv_stream_vram_bytes(g.sdsa_layers(), mtp, kv, context, g.top_k,
+                                                                     std::max(z.verify_rows, 64))
+                    : 0;
+    z.need = z.cells + need_states + stream_vram + batch_bytes(g, z.batch_rows, z.verify_rows, context) + kModuleRoom;
     uint64_t one_each = 0;
     for (const ExpertLayer& el : layers) {
         const uint64_t aligned = (el.blob_bytes + 255) / 256 * 256;
@@ -474,9 +488,13 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     if (pack_.geo.mtp_layers == 0 || req.spec < 2) pack_.experts.resize((size_t) pack_.geo.n_moe);
     cudaGetDevice(&device_);
     kv_ = req.kv == "int8" ? KvFmt::Int8 : KvFmt::Fp8;
-    kv_host_vmm_ = req.kv_host_vmm && core::vmm::host_granularity() > 0;
-    if (req.kv_host_vmm && !kv_host_vmm_)
-        basalt::log::warn("basalt mistral5", "--kv-resident host requested, but host NUMA VMM is unavailable; using VRAM KV cells");
+    const bool host_vmm_ok = core::vmm::host_granularity() > 0;
+    kv_host_use_vmm_ = req.kv_host_vmm && host_vmm_ok;
+    kv_host_vmm_ = req.kv_host_vmm && (host_vmm_ok || can_map_host_kv(std::max(1, req.sessions)));
+    if (kv_host_vmm_ && !kv_host_use_vmm_)
+        basalt::log::info("basalt mistral5", "--kv-resident host: host NUMA VMM unavailable; using mapped pinned host memory with GPU slot cache");
+    else if (req.kv_host_vmm && !kv_host_vmm_)
+        basalt::log::warn("basalt mistral5", "--kv-resident host requested, but host NUMA VMM and mapped pinned host KV are unavailable; using VRAM KV cells");
     const Geometry& g = pack_.geo;
     local_geo_ = g;
     auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "mistral5: " + e}; };
@@ -626,7 +644,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     reserve_mib_ = reserve.mib;
     basalt::log::info("basalt mistral5", "%d slot%s: KV pool %.0f MiB (cells %.0f%s, a slot's state %.0f), shared scratch %.0f MiB",
                       slots_, slots_ > 1 ? "s" : "", (double) kv_pool_[0].pool.budget() / 1048576.0, (double) cells / 1048576.0,
-                      kv_host_vmm_ ? " host-VMM" : "", (double) slot_bytes(g, mtp_, verify_rows_, batch_rows_ > 0) / 1048576.0,
+                      kv_host_use_vmm_ ? " host-VMM" : kv_host_vmm_ ? " host-mapped" : "", (double) slot_bytes(g, mtp_, verify_rows_, batch_rows_ > 0) / 1048576.0,
                       (double) batch_bytes(g, batch_rows_, verify_rows_, want) / 1048576.0);
     const uint64_t reserved = (uint64_t) reserve.mib * kMiB;
     if (need + reserved > free_b)

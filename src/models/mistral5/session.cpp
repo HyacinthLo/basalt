@@ -434,9 +434,9 @@ bool Session::init(std::string& err) {
             return false;
         }
     w_ = m_.batch().solo;
-    // the cells: when kv_host_vmm is on, split the small indexer keys (full-context linear scan) into fast VRAM and keep
-    // each layer's K/V rows in its own contiguous host NUMA VMM array so prompt prefill can DMA a layer's whole K/V
-    // slice sequentially into VRAM instead of issuing tens of millions of scattered PCIe reads.
+    // the cells: when kv_host_vmm is on, split the small indexer keys (full-context linear scan) into fast VRAM, keep
+    // each layer's K/V rows in its own contiguous host-RAM array (host NUMA VMM or mapped pinned memory), and attach a
+    // fixed-size GPU CLOCK slot cache (SdsaKvStream) so decode and un-staged prefill read hot rows from HBM.
     const bool mtp = m_.mtp() != nullptr;
     if (m_.kv_host_vmm()) {
         const int n_kv = g_.sdsa_layers() + (mtp ? 1 : 0);
@@ -448,8 +448,23 @@ bool Session::init(std::string& err) {
         for (int i = 0; i < n_kv; ++i) {
             const KvFmt fmt = (mtp && i == g_.sdsa_layers()) ? KvFmt::Bf16 : m_.kv_fmt();
             const uint64_t row_b = (uint64_t) kv_row_bytes(fmt);
-            uint8_t* p = (uint8_t*) pk_.add(row_b, m_.context(), err, /*host_vmm=*/true);
-            if (!p) return false;
+            uint8_t* p = nullptr;
+            if (m_.kv_host_use_vmm()) {
+                p = (uint8_t*) pk_.add(row_b, m_.context(), err, /*host_vmm=*/true);
+                if (!p) return false;
+            } else {
+                void* hp = nullptr;
+                void* dp = nullptr;
+                const size_t bytes = (size_t) row_b * (size_t) m_.context();
+                if (cudaHostAlloc(&hp, bytes, cudaHostAllocMapped) != cudaSuccess ||
+                    cudaHostGetDevicePointer(&dp, hp, 0) != cudaSuccess) {
+                    if (hp) cudaFreeHost(hp);
+                    err = "cannot allocate mapped host KV layer (" + std::to_string(bytes >> 20) + " MiB)";
+                    return false;
+                }
+                pinned_.push_back(hp);
+                p = static_cast<uint8_t*>(dp);
+            }
             kv_layers_.push_back(p);
             kv_layer_cs_.push_back((int64_t) row_b);
         }
@@ -465,6 +480,51 @@ bool Session::init(std::string& err) {
         if (mtp)
             mtp_cache_ = SdsaCache{kv_layers_[caches_.size()], (uint8_t*) idx_at[caches_.size()],
                                    KvFmt::Bf16, kv_layer_cs_[caches_.size()], idx_cs_};
+        // Pack all layers' SdsaKvStream tables, slots, and remap scratch into one 256B-aligned VRAM arena to match
+        // sdsa_kv_stream_vram_bytes() exactly without per-allocation 2 MiB CUDA rounding overhead.
+        kv_stream_sel_rows_ = std::max(w_.R, 64);
+        const uint64_t arena_b =
+            sdsa_kv_stream_vram_bytes(g_.sdsa_layers(), mtp, m_.kv_fmt(), m_.context(), g_.top_k, kv_stream_sel_rows_);
+        bool stream_ok = true;
+        auto* arena = static_cast<uint8_t*>(alloc((size_t) arena_b, stream_ok));
+        if (!stream_ok || !arena) {
+            err = "out of device memory for host-KV GPU slot cache (" + std::to_string(arena_b >> 20) + " MiB)";
+            return false;
+        }
+        uint64_t off = 0;
+        const auto take = [&](uint64_t bytes) -> uint8_t* {
+            const uint64_t n = sdsa_stream_align256(bytes);
+            uint8_t* ptr = arena + off;
+            off += n;
+            return ptr;
+        };
+        kv_streams_.clear();
+        kv_streams_.reserve((size_t) n_kv);
+        for (int i = 0; i < n_kv; ++i) {
+            const bool is_mtp = mtp && i == g_.sdsa_layers();
+            const size_t row_b = (size_t) kv_layer_cs_[(size_t) i];
+            const SdsaKvStreamPlan sp = plan_sdsa_kv_stream(m_.context(), g_.top_k, row_b, is_mtp);
+            SdsaKvStreamMap sm;
+            sm.n_pos = m_.context();
+            sm.n_slots = sp.n_slots;
+            sm.row_bytes = (int32_t) row_b;
+            sm.page_table = reinterpret_cast<int32_t*>(take((uint64_t) m_.context() * sizeof(int32_t)));
+            const uint64_t per_slot = (uint64_t) sp.n_slots * sizeof(int32_t);
+            sm.slot_pos = reinterpret_cast<int32_t*>(take(per_slot));
+            sm.slot_stamp = reinterpret_cast<int32_t*>(take(per_slot));
+            sm.slot_ref = reinterpret_cast<int32_t*>(take(per_slot));
+            sm.miss_pos = reinterpret_cast<int32_t*>(take(per_slot));
+            sm.miss_slot = reinterpret_cast<int32_t*>(take(per_slot));
+            sm.ctl = reinterpret_cast<int32_t*>(take((uint64_t) kSdsaStreamCtlInts * sizeof(int32_t)));
+            sm.slots = take(sp.slot_bytes);
+            kv_streams_.push_back(sm);
+        }
+        kv_stream_sel_ = reinterpret_cast<int32_t*>(
+            take((uint64_t) kv_stream_sel_rows_ * (uint64_t) std::max(1, g_.top_k) * sizeof(int32_t)));
+        kv_stream_slots_ = reinterpret_cast<int32_t*>(take((uint64_t) kBatchCap * sizeof(int32_t)));
+        reset_kv_streams();
+        basalt::log::info("basalt mistral5", "host-KV GPU slot cache: %d layers, %.1f MiB VRAM (%s)",
+                          n_kv, (double) arena_b / 1048576.0, m_.kv_host_use_vmm() ? "host-VMM" : "mapped-pinned");
     } else {
         std::vector<void*> at;
         cs_ = pk_.add_cells(cell_sizes(g_, m_.kv_fmt(), mtp), m_.context(), at, err, false);
@@ -524,6 +584,49 @@ bool Session::init(std::string& err) {
     return true;
 }
 
+SdsaKvStreamMap* Session::kv_stream_of(int state) {
+    if (kv_streams_.empty()) return nullptr;
+    if (state == kMtpState)
+        return m_.mtp() && (int) kv_streams_.size() > g_.sdsa_layers() ? &kv_streams_[(size_t) g_.sdsa_layers()]
+                                                                       : nullptr;
+    if (state >= 0 && state < g_.sdsa_layers() && state < (int) kv_streams_.size()) return &kv_streams_[(size_t) state];
+    return nullptr;
+}
+
+void Session::reset_kv_streams() {
+    kv_stream_needs_reset_ = false;
+    kv_stream_dirty_ = false;
+    for (const SdsaKvStreamMap& sm : kv_streams_) sdsa_kv_stream_reset(sm, stream_);
+}
+
+void Session::invalidate_kv_streams_from(int64_t pos) {
+    if (kv_streams_.empty()) return;
+    if (pos <= 0) {
+        reset_kv_streams();
+        return;
+    }
+    kv_stream_needs_reset_ = false;
+    for (const SdsaKvStreamMap& sm : kv_streams_) sdsa_kv_stream_invalidate_from(sm, pos, stream_);
+}
+
+void Session::prepare_kv_streams(int64_t pos) {
+    if (kv_streams_.empty()) return;
+    if (kv_stream_needs_reset_) {
+        reset_kv_streams();
+        if (pos > 0) kv_stream_dirty_ = true;
+    }
+    if (!kv_stream_dirty_) return;
+    kv_stream_dirty_ = false;
+    const int64_t sdsa_n = std::min(pos, backed_);
+    const int64_t mtp_n = m_.mtp() ? std::min({pos, mtp_next_, backed_}) : 0;
+    for (size_t i = 0; i < caches_.size() && i < kv_streams_.size(); ++i)
+        sdsa_kv_stream_warm_seed(kv_streams_[i], caches_[i].kv, kv_stride(caches_[i]), sdsa_n, kSdsaStreamWarmSeed,
+                                 stream_);
+    if (m_.mtp() && kv_streams_.size() > caches_.size())
+        sdsa_kv_stream_warm_seed(kv_streams_[caches_.size()], mtp_cache_.kv, kv_stride(mtp_cache_), mtp_n,
+                                 kSdsaStreamWarmSeed, stream_);
+}
+
 int64_t Session::keys_of(int64_t last) const {
     int64_t k = 1024;
     while (k < last + 1) k <<= 1;
@@ -551,6 +654,7 @@ bool Session::settle(int64_t pos, std::string& err, bool allow_fold) {
         mtp_next_ = 0;
         cudaMemsetAsync(gs_, 0, gs_floats_ * 4, stream_);
         cudaMemsetAsync(gconv_, 0, (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4, stream_);
+        reset_kv_streams();
         return true;
     }
     if (plan.action == GdpSettleAction::FlushFold) {

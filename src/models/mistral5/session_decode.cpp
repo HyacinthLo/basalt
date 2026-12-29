@@ -85,6 +85,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     cells_valid_ = std::min(cells_valid_, r.pos);
     const bool allow_fold = !m_.tp2();
     if (!settle(r.pos, err, allow_fold)) return {model::Status::Error, "mistral5: " + err};
+    prepare_kv_streams(r.pos);
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     bool tp2_synced = false;
     for (int t0 = 0; t0 < r.n_tokens; t0 += w_.R) {

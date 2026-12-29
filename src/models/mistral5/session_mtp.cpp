@@ -36,7 +36,7 @@ bool Session::mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, 
         mtp_concat(w.xr, h + (size_t) r0 * E, mt.enorm, mt.hnorm, g_.rms_eps, n, E, w.proj, stream_);   // proj: 2 E a row and more
         mx8(w, mt.eh, w.proj, n, w.xf);
         bk::rms_norm_rows(w.xf, mt.attn_norm, n, E, g_.rms_eps, w.xa, stream_);
-        sdsa_keys(w, mt.sdsa, mtp_cache_, w.xa, n, w.io + w.R, true);
+        sdsa_keys(w, mt.sdsa, mtp_cache_, w.xa, n, w.io + w.R, true, false, kMtpState);
     }
     return check(err);
 }
@@ -235,6 +235,7 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
     int64_t most_keys = 1;
     for (size_t r = 0; r < on.size(); ++r) {
         const int i = at[r];
+        on[r]->prepare_kv_streams(pos[i]);
         for (int j = 0; j < kMaxDrafts; ++j) b.dr.io_h[(size_t) j * S + r] = (int32_t) (pos[i] - 1 + j);
         b.dr.io_h[(size_t) kMaxDrafts * S + r] = anchors[i];
         cudaMemcpyAsync(b.dr.hin + r * (size_t) g_.n_embd, on[r]->h_last_, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
@@ -304,14 +305,14 @@ void Session::draft_chain(int n, int64_t keys) {
             std::swap(stream_, side_);
             cudaEventRecord(join_ev_, side_);
             bk::rms_norm_rows(ds_.x, mt.attn_norm, 1, E, eps, w.xa, stream_);
-            sdsa(w, mt.sdsa, mtp_cache_, w.xa, 1, pos, keys, w.upd);
+            sdsa(w, mt.sdsa, mtp_cache_, w.xa, 1, pos, keys, w.upd, false, kMtpState);
             bk::add_rms_norm(ds_.x, w.upd, nullptr, mt.ffn_norm, 1, E, eps, ds_.res, w.xf, stream_);
             window_mlp(w, mt.moe.sh_up, mt.moe.sh_down, 1);
         } else {
             // a block without its own MoE norm routes after its mixer: the routed experts read the shared expert's input,
             // on the side stream beside the shared expert (disjoint decode Work buffers)
             bk::rms_norm_rows(ds_.x, mt.attn_norm, 1, E, eps, w.xa, stream_);
-            sdsa(w, mt.sdsa, mtp_cache_, w.xa, 1, pos, keys, w.upd);
+            sdsa(w, mt.sdsa, mtp_cache_, w.xa, 1, pos, keys, w.upd, false, kMtpState);
             bk::add_rms_norm(ds_.x, w.upd, nullptr, mt.ffn_norm, 1, E, eps, ds_.res, w.xf, stream_);
             cudaEventRecord(fork_ev_, stream_);
             cudaStreamWaitEvent(side_, fork_ev_, 0);
@@ -354,6 +355,7 @@ model::Result Session::draft_ready(int64_t pos, int& n) {
 model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     if (m_.tp2()) return draft_begin_tp2(anchor, pos, n);
     if (model::Result r = draft_ready(pos, n); !r.ok() || n == 0) return r;
+    prepare_kv_streams(pos);
     std::string err;
     for (int j = 0; j < kMaxDrafts; ++j) ds_.io_h[j] = (int32_t) (pos - 1 + j);
     ds_.io_h[kMaxDrafts] = anchor;

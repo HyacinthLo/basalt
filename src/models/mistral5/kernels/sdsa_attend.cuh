@@ -164,7 +164,8 @@ template <KvFmt F, bool WHOLE_ROW, int MAX_H = kSdsaHeadTile, bool TILED = false
 __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos,
                                   const int32_t* __restrict__ sel, int heads, int top_k, float scale,
                                   const uint8_t* __restrict__ cache, size_t rb, int chunks, Part* __restrict__ parts,
-                                  float* __restrict__ outs, float* __restrict__ out, int r0, AttnSmem<MAX_H>& sm) {
+                                  float* __restrict__ outs, float* __restrict__ out, int r0, AttnSmem<MAX_H>& sm,
+                                  bool sel_remapped = false) {
     static_assert(MAX_H == 8 || MAX_H == kSdsaHeadTile, "MAX_H must be 8 or kSdsaHeadTile");
     const int rs = WHOLE_ROW ? (TILED ? (int) blockIdx.y : (int) blockIdx.x)
                              : (TILED ? (int) blockIdx.z : (int) blockIdx.y);
@@ -183,7 +184,7 @@ __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, con
     const int grp = warp >> 2, wq = warp & 3;
     const int kk0 = tid >> 4, kk1 = kk0 + 16;
     const int e_off = (tid & 15) * 16;
-    const bool use_sel = n > top_k;
+    const bool use_sel = sel_remapped || n > top_k;
     const int32_t* sel_r = sel + (size_t) r * top_k;
 
     auto key_at = [&](int32_t t_base, int kk) -> int32_t {
@@ -381,10 +382,11 @@ template <KvFmt F, bool WHOLE_ROW, int MAX_H = kSdsaHeadTile, bool TILED = false
 __device__ void attend_tiles_stage(const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos,
                                    const int32_t* __restrict__ sel, int heads, int top_k, float scale,
                                    const uint8_t* __restrict__ cache, size_t rb, int chunks, Part* __restrict__ parts,
-                                   float* __restrict__ outs, float* __restrict__ out, int r0) {
+                                   float* __restrict__ outs, float* __restrict__ out, int r0,
+                                   bool sel_remapped = false) {
     __shared__ __align__(16) AttnSmem<MAX_H> sm;
     attend_tiles_body<F, WHOLE_ROW, MAX_H, TILED>(q, ld_q, pos, sel, heads, top_k, scale, cache, rb, chunks, parts, outs, out,
-                                           r0, sm);
+                                                  r0, sm, sel_remapped);
 }
 
 // Block per (head, row), 256 threads (1 per head dim): computes per-head chunk weights once in smem, reduces coalesced,

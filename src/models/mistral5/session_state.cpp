@@ -131,6 +131,7 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
         if (!m_.experts()->prompt_begin(stream_, err) || cudaStreamSynchronize(stream_) != cudaSuccess) return false;
     }
     backed_ = positions;
+    if (kv_stream_needs_reset_) reset_kv_streams();
     idle_guard.armed = false;
     return !st.needs_restore() || prompt_->restore_tier(stream_, err);
 }
@@ -248,6 +249,8 @@ uint64_t Session::release_idle_kv_locked() {
     pk_.trim(0, m_.kv_pool());
     idle_kept_ = false;
     backed_ = 0;
+    kv_stream_needs_reset_ = !kv_streams_.empty();
+    kv_stream_dirty_ = false;
     const uint64_t freed = had > pk_.backing() ? had - pk_.backing() : 0;
     if (freed > 0 && m_.experts()) m_.experts()->rearm_copies();
     return freed;
@@ -266,7 +269,13 @@ void Session::kv_trim(int64_t positions) {
         win_folded_ = false;
     }
     if (m_.vram_loan()) {
-        if (positions == 0) stale_ = false;
+        if (positions == 0) {
+            stale_ = false;
+            kv_stream_needs_reset_ = !kv_streams_.empty();
+            kv_stream_dirty_ = false;
+        } else if (!kv_streams_.empty() && positions < backed_) {
+            invalidate_kv_streams_from(positions);
+        }
         return;   // keep the backing promised to this slot for the duration of the loan
     }
     if (positions >= backed_) return;
@@ -281,6 +290,8 @@ void Session::kv_trim(int64_t positions) {
             backed_ = 0;
             idle_kept_ = pk_.backed() > 0;
             stale_ = false;
+            kv_stream_needs_reset_ = !kv_streams_.empty();
+            kv_stream_dirty_ = false;
         }
         if (pk_.backing() < had && m_.experts()) m_.experts()->rearm_copies();
         return;
@@ -288,10 +299,16 @@ void Session::kv_trim(int64_t positions) {
     if (positions == 0) {
         const std::lock_guard<std::mutex> lk(m_.sessions_mu());
         idle_kept_ = false;
+        kv_stream_needs_reset_ = !kv_streams_.empty();
+        kv_stream_dirty_ = false;
     }
     pk_.trim(positions, m_.kv_pool());
     backed_ = positions;
-    if (positions == 0) stale_ = false;   // the conversation left the card: the next starts at 0 or is restored
+    if (positions == 0) {
+        stale_ = false;   // the conversation left the card: the next starts at 0 or is restored
+    } else if (!kv_streams_.empty()) {
+        invalidate_kv_streams_from(positions);
+    }
     if (pk_.backing() < had && m_.experts()) m_.experts()->rearm_copies();
 }
 
@@ -523,7 +540,7 @@ model::Result Session::save_park_cells(std::vector<core::ConversationKv>& kv, in
     if (positions < 0 || positions > backed_) return {model::Status::Error, "mistral5: positions that were never run"};
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
     kv.clear();
-    auto save_one = [&](uint8_t* ptr, int64_t stride, const char* what) -> model::Result {
+    auto save_one = [&](uint8_t* ptr, int64_t stride, const char* what, cudaMemcpyKind kind) -> model::Result {
         core::ConversationKv k;
         k.format = kCellFormat;
         k.page_size = 1;
@@ -532,7 +549,7 @@ model::Result Session::save_park_cells(std::vector<core::ConversationKv>& kv, in
         k.k.resize_for_overwrite((size_t) positions * (size_t) stride, pool);
         if (!k.k.visit(0, k.k.size(), [&](uint8_t* p, size_t n, size_t at) {
                 core::map_copy_target(p, n);
-                return core::device_copy(p, ptr + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;
+                return core::device_copy(p, ptr + at, n, kind) == cudaSuccess;
             }))
             return {model::Status::Error, std::string("mistral5: reading the ") + what + " failed"};
         kv.push_back(std::move(k));
@@ -540,12 +557,12 @@ model::Result Session::save_park_cells(std::vector<core::ConversationKv>& kv, in
     };
     if (!kv_layers_.empty()) {
         for (size_t i = 0; i < kv_layers_.size(); ++i)
-            if (model::Result r = save_one(kv_layers_[i], kv_layer_cs_[i], "cells"); !r.ok()) return r;
+            if (model::Result r = save_one(kv_layers_[i], kv_layer_cs_[i], "cells", cudaMemcpyDefault); !r.ok()) return r;
         if (idx_cells_)
-            if (model::Result r = save_one(idx_cells_, idx_cs_, "indexer cells"); !r.ok()) return r;
+            if (model::Result r = save_one(idx_cells_, idx_cs_, "indexer cells", cudaMemcpyDeviceToHost); !r.ok()) return r;
         return {};
     }
-    return save_one(cells_, cs_, "cells");
+    return save_one(cells_, cs_, "cells", cudaMemcpyDeviceToHost);
 }
 
 model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
@@ -572,9 +589,9 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
         if (!ok1) return {model::Status::Error, "mistral5: the second card's stream failed"};
     }
     cells_valid_ = 0;
-    auto load_one = [&](size_t idx, uint8_t* ptr, int64_t stride, const char* what) -> model::Result {
+    auto load_one = [&](size_t idx, uint8_t* ptr, int64_t stride, const char* what, cudaMemcpyKind kind) -> model::Result {
         if (!kv[idx].k.visit(0, (size_t) positions * (size_t) stride, [&](const uint8_t* p, size_t n, size_t at) {
-                if (core::device_copy(ptr + at, p, n, cudaMemcpyHostToDevice) != cudaSuccess) return false;
+                if (core::device_copy(ptr + at, p, n, kind) != cudaSuccess) return false;
                 if (!m_.tp2() || ptr != cells_) return true;
                 bool ok1 = false;
                 m_.tp_worker().run([&] { ok1 = core::device_copy(r1_.cells + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess; });
@@ -585,13 +602,18 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     };
     if (!kv_layers_.empty()) {
         for (size_t i = 0; i < kv_layers_.size(); ++i)
-            if (model::Result r = load_one(i, kv_layers_[i], kv_layer_cs_[i], "cells"); !r.ok()) return r;
+            if (model::Result r = load_one(i, kv_layers_[i], kv_layer_cs_[i], "cells", cudaMemcpyDefault); !r.ok())
+                return r;
         if (idx_cells_)
-            if (model::Result r = load_one(kv_layers_.size(), idx_cells_, idx_cs_, "indexer cells"); !r.ok()) return r;
+            if (model::Result r = load_one(kv_layers_.size(), idx_cells_, idx_cs_, "indexer cells", cudaMemcpyHostToDevice);
+                !r.ok())
+                return r;
+        reset_kv_streams();
+        if (!kv_streams_.empty() && positions > 0) kv_stream_dirty_ = true;
         cells_valid_ = positions;
         return {};
     }
-    if (model::Result r = load_one(0, cells_, cs_, "cells"); !r.ok()) return r;
+    if (model::Result r = load_one(0, cells_, cs_, "cells", cudaMemcpyHostToDevice); !r.ok()) return r;
     cells_valid_ = positions;
     return {};
 }
