@@ -480,8 +480,8 @@ __global__ void split_peer_ids_kernel(const int32_t* __restrict__ ids, const uin
     if (i >= n) return;
     const int32_t e = ids[i];
     const bool p = e >= 0 && on_peer[e] != 0;
-    ids_main[i] = p ? -1 : e;
-    ids_peer[i] = p ? e : -1;
+    if (ids_main) ids_main[i] = p ? -1 : e;
+    if (ids_peer) ids_peer[i] = p ? e : -1;
 }
 
 __global__ void __launch_bounds__(kRowThreads) latent_peer_sum_kernel(

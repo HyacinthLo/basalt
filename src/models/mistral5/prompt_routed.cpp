@@ -296,6 +296,8 @@ bool PromptPath::take_open(cudaStream_t st, int rows) {
     const bool pass = !staging_ || (!small_ && (boundary_ >= 0 || pass_serves(rows, rows_, pass_cap(), asked_, ride_, rode_)));
     const bool routed = staging_ && chunk_by_chunk(rows, rows_, pass_slots(), pass) && routed_pays(std::min(rows, rows_));
     if (!routed && !pass) return false;
+    // Re-open if a pass CPU offload plan needs to be turned on, changed for a new pass width, or dropped.
+    if (!routed && staging_ && (pass_cpu_ ? rows != pass_cpu_rows_ : pass_cpu_wants(rows))) return false;
     // the layers of a routed read before wrote their own entries: a pass reads its tables again
     if (routed_ && !routed && !write_tables(st)) return false;
     routed_ = routed;
@@ -321,8 +323,12 @@ void PromptPath::routed_close() {
     for (void* p : {(void*) ids_h_, (void*) dst_h_, (void*) lat_h_, (void*) cpu_out_, (void*) tab_h_})
         if (p) cudaFreeHost(p);
     if (ids_d_) cudaFree(ids_d_);
+    if (cpu_mask_d_) cudaFree(cpu_mask_d_);
+    if (cpu_ready_ev_) cudaEventDestroy(cpu_ready_ev_);
     if (acts_) platform::free_aligned(acts_);
     ids_h_ = dst_h_ = ids_d_ = nullptr;
+    cpu_mask_d_ = nullptr;
+    cpu_ready_ev_ = nullptr;
     lat_h_ = cpu_out_ = nullptr;
     tab_h_ = nullptr;
     acts_ = nullptr;
@@ -338,6 +344,8 @@ bool PromptPath::routed_open() {
     const auto pin = [](void* p, size_t n) { return cudaHostAlloc((void**) p, n, cudaHostAllocMapped) == cudaSuccess; };
     if (!pin(&ids_h_, room.choices) || !pin(&dst_h_, room.choices) || !pin(&lat_h_, room.latent) || !pin(&tab_h_, room.table) ||
         !pin(&cpu_out_, room.pool) || cudaMalloc((void**) &ids_d_, room.choices) != cudaSuccess ||
+        cudaMalloc((void**) &cpu_mask_d_, std::max<size_t>(16, (size_t) g.n_moe * g.n_expert)) != cudaSuccess ||
+        cudaEventCreateWithFlags(&cpu_ready_ev_, cudaEventDisableTiming) != cudaSuccess ||
         !(acts_ = (uint8_t*) platform::alloc_aligned((size_t) kRoutedRows * act_stride_, 64)))
         return false;
     cnt_.assign((size_t) g.n_expert, 0);
@@ -484,8 +492,10 @@ void PromptPath::cpu_merge(float* out, cudaStream_t st) {
     if (!cpu_pending_) return;
     cpu_pending_ = false;
     const double ms = cpu_fut_.get();
-    if (units_ > 0) job_ms_ = routed_retimed(job_ms_, ms, units_);
-    bk::scatter_rows_f32(cpu_out_, out, dst_h_, cpu_n_, m_.geo().n_latent, st);   // both page-locked: the card reads them in place
+    if (ms < 0.0) throw std::runtime_error("mistral5 prompt: async CPU expert sync failed");
+    if (ms > 0.0 && units_ > 0) job_ms_ = routed_retimed(job_ms_, ms, units_);
+    if (cpu_n_ > 0)
+        bk::scatter_rows_f32(cpu_out_, out, dst_h_, cpu_n_, m_.geo().n_latent, st);   // both page-locked: the card reads them in place
     for (size_t at = 0; at < late_.size();) {
         if (cudaStreamSynchronize(st) != cudaSuccess) throw std::runtime_error("mistral5 prompt: the pool's rows did not reach the card");
         pool_turn();

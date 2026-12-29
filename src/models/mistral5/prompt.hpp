@@ -172,7 +172,10 @@ public:
     /// layer `l` for choices `ids` [rows][k] into `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging
     /// is free for the next layer using that bank.
     void experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st, bool lat_ready = false);
-    /// The CPU's rows of a routed read into `out` (after experts(), before the rows are combined). Nothing otherwise.
+    /// Begin asynchronous CPU execution of the statically offloaded cold experts of layer `l` (no-op unless pass CPU
+    /// offload is active for layer `l`). Must run while `lat` is live on `st` (before `gdp_input` aliases `w.proj`).
+    void start_pass_cpu(int l, const float* lat, const int32_t* ids, int rows, cudaStream_t st);
+    /// The CPU's rows of a routed read or pass CPU offload into `out` (after experts(), before latent_combine).
     void cpu_merge(float* out, cudaStream_t st);
     // A routed read: at most a chunk of rows, every expert off the card in RAM, no second card. Copying in all of them costs the
     // same for any read, and most take a few rows of a short one. So each layer's choices come back to the host first: the
@@ -384,6 +387,17 @@ private:
     bool judged_ = false;
     bool small_ = false;                            // the path was opened for a routed read: a pass opens it again
     uint64_t r_layers_ = 0, r_copies_ = 0, r_cpu_ = 0, r_off_ = 0;
+    // ---- asynchronous CPU offload of cold experts during PCIe-bound streamed passes (prompt_pass_cpu.cpp)
+    bool pass_cpu_wants(int rows) const;
+    void prepare_pass_cpu(int call_rows, int pass_chunks, uint64_t untouched, cudaStream_t st);
+    void pass_cpu_end();
+    uint8_t* cpu_mask_d_ = nullptr;                 // device [n_moe * n_expert]: 1 for statically CPU-offloaded experts
+    cudaEvent_t cpu_ready_ev_ = nullptr;            // D2H of ids_h_ + lat_h_ completed on stream_
+    std::vector<uint8_t> pass_cpu_mask_;            // host [n_moe * n_expert]
+    std::vector<int> pass_cpu_n_;                   // host [n_moe] count of CPU experts per layer
+    bool pass_cpu_ = false;
+    int pass_cpu_rows_ = 0;
+    uint64_t pc_layers_ = 0, pc_experts_ = 0, pc_pairs_ = 0;
 };
 
 }  // namespace basalt::models::mistral5

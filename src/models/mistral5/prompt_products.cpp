@@ -200,10 +200,16 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
     const int NE = g.n_expert;
     if (!lat_ready) quantize_latent(lat, rows, st);
     if (staging_ && routed_) return experts_routed(l, lat, ids, rows, out, st);
+    const int32_t* gpu_ids = ids;
+    if (staging_ && pass_cpu_ && l < (int) pass_cpu_n_.size() && pass_cpu_n_[(size_t) l] > 0) {
+        if (!cpu_pending_) start_pass_cpu(l, lat, ids, rows, st);
+        split_peer_ids(ids, cpu_mask_d_ + (size_t) l * NE, ids_d_, nullptr, rows * g.n_used, st);
+        gpu_ids = ids_d_;
+    }
     if (staging_) cudaStreamWaitEvent(st, copied_[l % banks_], 0);
     const bool colmajor_dn = m_.tier() && m_.tier()->fmt(l).sparse_down;
     expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
-                    reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), route_act_, rows, ids, rows,
+                    reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), route_act_, rows, gpu_ids, rows,
                     (int64_t) rows * g.n_used, out, st, colmajor_dn, m_.tier() && m_.tier()->fmt(l).down_sectors);
     if (l == 0) pass_rows_ += rows;
     if (staging_ && !hold_ && l + 1 == g.n_moe && pass_timed_ && cudaEventRecord(pass_ev_[1], st) == cudaSuccess) timed_rows_ = pass_rows_;

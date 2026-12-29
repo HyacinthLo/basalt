@@ -176,6 +176,22 @@ int main() {
               "seeded Flash cold 4K chooses routed read");
         check(!routed_pays(routed_layer_ms(s16k, 0.206, 0.074), card_ms * 14856, copies_full),
               "seeded Flash cold 16K stays on full pass");
+
+        // pass CPU offload: PCIe-bound 8K/16K passes offload coldest off-card experts while GPU-bound 65K/131K passes stay GPU-only
+        std::vector<std::pair<int, int>> asc8k, asc16k, asc32k;
+        seeded.expected_off_asc(0, off_flash.data(), 8192, asc8k);
+        seeded.expected_off_asc(0, off_flash.data(), 15360, asc16k);
+        seeded.expected_off_asc(0, off_flash.data(), 32768, asc32k);
+        constexpr double kBlob = 11.43 * 1048576.0;
+        const PassCpuPlan p8k = plan_pass_cpu(asc8k, 1, 8192, 1536, K, JOB, 0.206, kBlob, 0.074, 0.0033 * 8192);
+        const PassCpuPlan p16k = plan_pass_cpu(asc16k, 2, 7680, 1536, K, JOB, 0.206, kBlob, 0.074, 0.0033 * 15360);
+        const PassCpuPlan p32k = plan_pass_cpu(asc32k, 4, 8192, 1536, K, JOB, 0.206, kBlob, 0.074, 0.0033 * 32768);
+        const PassCpuPlan pfast = plan_pass_cpu(asc16k, 2, 7680, 1536, K, JOB, 0.05, kBlob, 0.074, 0.0033 * 15360);
+        check(p8k.experts > 40 && p8k.best_ms < p8k.base_ms * 0.96, "PCIe-bound Flash 8K pass offloads cold experts to CPU");
+        check(p16k.experts > 20 && p16k.pairs_per_chunk <= kRoutedPoolRows / 2 && p16k.best_ms < p16k.base_ms * 0.96,
+              "PCIe-bound Flash 16K pass offloads cold experts to CPU within safety cap");
+        check(p32k.experts == 0, "GPU-compute-bound 32K/65K pass skips pass CPU offload");
+        check(pfast.experts == 0, "fast-link pass skips pass CPU offload");
     }
 
     if (failures) return 1;

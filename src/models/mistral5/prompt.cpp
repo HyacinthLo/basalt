@@ -702,6 +702,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     uint64_t untouched = 0;
     if (!alloc_scan_fork(protect, protect ? loan : bufs_.left, kMargin, untouched, err)) return false;
     if (!alloc_gdp_tc_buf(protect, protect || tier->ext_lent_bytes() > 0, untouched, kMargin, untouched, err)) return false;
+    prepare_pass_cpu(total_rows, pass_cap(), untouched, st);
     int reused = 0, ready = 0, files = 0;
     ram_.assign((size_t) NL, {});
     std::vector<const void*> up((size_t) NL * NE), dn((size_t) NL * NE);
@@ -717,8 +718,9 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             }
             if (!dev) {
                 off_host_[(size_t) l * NE + e] = tier->host_blob(l, e);
-                // no pair reads a routed read's entry before the layer that stages it writes it
-                if (routed_ && off_host_[(size_t) l * NE + e]) dev = staging_;
+                // routed reads and pass-CPU-offloaded experts never read a staged GPU blob from the pass table
+                if ((routed_ || (pass_cpu_ && pass_cpu_mask_[(size_t) l * NE + e])) && off_host_[(size_t) l * NE + e])
+                    dev = staging_;
             }
             if (!dev) {
                 Staged x{0, tier->host_blob(l, e), m_.pack().experts[(size_t) l].blob_bytes};
@@ -798,6 +800,7 @@ bool PromptPath::end(cudaStream_t st, std::string& err, bool defer_peer) {
     began_ = aged_ = false;
     tier_epoch_ = 0;
     routed_end();
+    pass_cpu_end();
     const cudaError_t se = cudaStreamSynchronize(st);
     const cudaError_t ce = copy_ ? cudaStreamSynchronize(copy_) : cudaSuccess;
     free_all();

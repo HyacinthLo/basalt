@@ -152,6 +152,20 @@ public:
         return routed_split(order_, expected_, room, job_rows, copy_ms, job_ms);
     }
 
+    /// Expected pairs across `rows` tokens for every off-card expert (`off[e] != 0`), sorted ascending (coldest first).
+    void expected_off_asc(int l, const uint8_t* off, int rows, std::vector<std::pair<int, int>>& out) const {
+        out.clear();
+        if (!off || rows <= 0 || experts_ <= 0) return;
+        const float* c = chosen_.data() + (size_t) l * experts_;
+        const double each = rows / (rows_[(size_t) l] + kEvenRows);
+        for (int e = 0; e < experts_; ++e) {
+            if (!off[e]) continue;
+            const double n = each * (c[e] + kEvenRows * even_);
+            out.emplace_back((int) std::lround(n), e);
+        }
+        std::stable_sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    }
+
 private:
     static constexpr double kEvenRows = 64;   // the rows' worth of even choices beside the seen ones: a short read misses most experts
     int experts_ = 0;
@@ -188,6 +202,67 @@ inline double routed_cold_card_ms(uint64_t dense_bytes, int n_moe, int sm_count,
     const double flops_per_row_layer = 2.0 * (double) dense_bytes / (double) n_moe;
     const double eff_flops_per_ms = 0.20 * (double) sm_count * (double) clock_khz * 2048.0;
     return std::max(0.002, flops_per_row_layer / eff_flops_per_ms);
+}
+
+/// Static per-layer plan for offloading the coldest off-card experts to the CPU pool during a PCIe-bound streamed pass.
+struct PassCpuPlan {
+    int experts = 0;           ///< coldest prefix of `off_asc` computed on CPU instead of copied over PCIe
+    int pairs_per_chunk = 0;   ///< expected CPU pairs per chunk
+    double base_ms = 0.0;      ///< baseline per-layer time (all off-card copied over PCIe)
+    double best_ms = 0.0;      ///< projected per-layer time with `experts` on CPU
+};
+
+/// Price how many coldest off-card experts from `off_asc` (sorted ascending by expected pairs across the pass) should
+/// run asynchronously on the CPU pool beside overlapped PCIe H2D and GPU compute. Returns 0 whenever the pass is
+/// GPU-compute bound (e.g. long multi-chunk passes) or predicted wall-time savings are under 4%.
+inline PassCpuPlan plan_pass_cpu(const std::vector<std::pair<int, int>>& off_asc, int n_chunks, int chunk_rows,
+                                 int n_latent, int n_used, int job_rows, double copy_ms, double blob_bytes,
+                                 double job_ms, double gpu_layer_ms, int max_cpu_pairs_per_chunk = kRoutedPoolRows / 2) {
+    PassCpuPlan p;
+    const int n_off = (int) off_asc.size();
+    if (n_off <= 0 || n_chunks <= 0 || chunk_rows <= 0 || job_rows <= 0 || copy_ms <= 0.0 || blob_bytes <= 0.0 ||
+        job_ms <= 0.0 || gpu_layer_ms <= 0.0 || max_cpu_pairs_per_chunk <= 0)
+        return p;
+    const double h2d_all = (double) n_off * copy_ms;
+    p.base_ms = std::max(h2d_all, gpu_layer_ms);
+    p.best_ms = p.base_ms;
+    if (h2d_all <= gpu_layer_ms * 1.05) return p;
+
+    const double bytes_per_ms = blob_bytes / copy_ms;
+    const double d2h_bytes = (double) chunk_rows * (double) (n_latent + n_used) * 4.0;
+    const double d2h_ms = 1.25 * d2h_bytes / bytes_per_ms;
+    const double quant_ms = 0.5 * d2h_ms;
+    const double ret_pair_ms = (double) n_latent * 4.0 / bytes_per_ms;
+
+    int cpu_pairs_chunk = 0;
+    double cpu_compute_ms = 0.0;
+    double best_t = p.base_ms;
+    int best_m = 0, best_pairs = 0;
+
+    for (int m = 1; m <= n_off; ++m) {
+        const int c_pass = std::max(1, off_asc[(size_t) (m - 1)].first);
+        const int c_chunk = (c_pass + n_chunks - 1) / n_chunks;
+        if (cpu_pairs_chunk + c_chunk > max_cpu_pairs_per_chunk) break;
+        cpu_pairs_chunk += c_chunk;
+        cpu_compute_ms += (double) n_chunks * routed_units(c_chunk, job_rows) * job_ms;
+        const double ret_ms = (double) n_chunks * (double) cpu_pairs_chunk * ret_pair_ms;
+        const double t_h2d = (double) (n_off - m) * copy_ms + ret_ms;
+        const double t_gpu = gpu_layer_ms + (double) n_chunks * d2h_ms + ret_ms;
+        const double t_cpu = ((double) n_chunks * (d2h_ms + quant_ms) + cpu_compute_ms) * 1.35;
+        const double t = std::max({t_h2d, t_gpu, t_cpu});
+        if (t < best_t) {
+            best_t = t;
+            best_m = m;
+            best_pairs = cpu_pairs_chunk;
+        }
+        if (t_cpu >= std::max(t_h2d, t_gpu)) break;
+    }
+    if (best_m > 0 && best_t < p.base_ms * 0.96) {
+        p.experts = best_m;
+        p.pairs_per_chunk = best_pairs;
+        p.best_ms = best_t;
+    }
+    return p;
 }
 
 }  // namespace basalt::models::mistral5

@@ -522,8 +522,9 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
         prompt_->route(x_hi, x_hi + (size_t) rows * E, rows, mw.router.w, mw.bias, ra, mw.lat_down.w, w.rlog, w.ids, w.rw,
                        w.lat, stream_);
         adapt(w, {{At::LatDown, w.lat}}, g_.n_latent, x, rows, w.ad_zr, adapter::Num::BF16);
-        if (beside) {   // quantize after adapt(At::LatDown) before gdp_input reuses w.proj (which holds w.lat)
+        if (beside) {   // quantize and kick off pass CPU offload before gdp_input reuses w.proj (which holds w.lat)
             prompt_->quantize_latent(w.lat, rows, stream_);
+            prompt_->start_pass_cpu(mw.layer, w.lat, w.ids, rows, stream_);
             scan_fork_ = mw.layer;
         } else {
             prompt_->experts(mw.layer, w.lat, w.ids, rows, w.ex_rows, stream_);
