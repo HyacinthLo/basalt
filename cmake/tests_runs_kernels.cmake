@@ -430,6 +430,7 @@ target_link_libraries(mx_vhead_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME mx_vhead_2048_parity COMMAND mx_vhead_parity 65536 5 2048)
 basalt_gpu_test(NAME mx_vhead_3072_parity COMMAND mx_vhead_parity 65536 5 3072)
 basalt_gpu_test(NAME mx_vhead_4096_parity COMMAND mx_vhead_parity 65536 5 4096)
+basalt_gpu_test(NAME mx_vhead_5632_parity COMMAND mx_vhead_parity 65536 5 5632)
 if(BASALT_MODEL_QWEN4EXP)
 # the decode GDN block against the per-stage verify kernels, bitwise (synthetic, GPU, no model; --bench)
 add_executable(dec_gdn_parity

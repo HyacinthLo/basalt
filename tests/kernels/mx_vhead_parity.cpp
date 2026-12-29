@@ -1,5 +1,5 @@
 // tests/kernels/mx_vhead_parity.cpp - the shared two-stage MXFP8 verify head (mx_vhead) against native_mxfp8_mmvq and
-// a CPU reference, for n_in in {2048, 3072, 4096}, on random MXFP8 rows scaled to a head's logit spread and quantized
+// a CPU reference, for n_in in {2048, 3072, 4096, 5632}, on random MXFP8 rows scaled to a head's logit spread and quantized
 // random columns, 1..64 columns:
 //   - the copy: a CPU fit of the dequantized rows gives the same levels and scales;
 //   - the rows near each column's top are exact (the bits of native_mxfp8_mmvq), every other row is the CPU score of

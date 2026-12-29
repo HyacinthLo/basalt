@@ -45,7 +45,9 @@ struct VScratch {   // the scoring kernel's last block leaves its part zeroed fo
 
 __host__ __device__ constexpr int v_xblk(int n_in) { return n_in / 32; }
 __host__ __device__ constexpr int v_quads(int n_in) { return n_in / 128; }
-__host__ __device__ constexpr int v_warps(int n_in) { return n_in == 2048 ? 4 : 8; }
+__host__ __device__ constexpr int v_warps(int n_in) {
+    return n_in == 2048 ? 4 : n_in == 5632 ? 11 : 8;
+}
 __host__ __device__ constexpr int v_qpw(int n_in) { return v_quads(n_in) / v_warps(n_in); }
 __host__ __device__ constexpr int v_gpw(int n_in) { return v_qpw(n_in) * 4; }
 __host__ __device__ inline size_t vtiles(int64_t n) { return (size_t) (n / 16); }
@@ -628,8 +630,8 @@ template <int N_IN>
 constexpr size_t vscore_wide_smem(int ncols) {
     return (size_t) ((ncols + 7) / 8) * (size_t) v_xblk(N_IN) * 4 * sizeof(uint2);
 }
-static_assert(vscore_wide_smem<4096>(kMxVheadMaxCols) +
-                  sizeof(float) * (v_warps(4096) * 16 * 9 + kMxVheadMaxCols * 16) + 64 <=
+static_assert(vscore_wide_smem<5632>(kMxVheadMaxCols) +
+                  sizeof(float) * (v_warps(5632) * 16 * 9 + kMxVheadMaxCols * 16) + 64 <=
                   99u * 1024u,
               "max wide-score total smem must fit within sm_120's 99 KiB opt-in limit");
 
@@ -742,7 +744,9 @@ void vproxy_pack_dispatch(const void* mxfp8_rows, int64_t n, void* proxy, cudaSt
         (const uint8_t*) mxfp8_rows, n, (uint32_t*) proxy, (__half*) ((char*) proxy + vlevels_bytes(N_IN, n)));
 }
 
-constexpr bool supported_width(int n_in) { return n_in == 2048 || n_in == 3072 || n_in == 4096; }
+constexpr bool supported_width(int n_in) {
+    return n_in == 2048 || n_in == 3072 || n_in == 4096 || n_in == 5632;
+}
 
 }  // namespace
 
@@ -759,7 +763,8 @@ void mx_vproxy_pack(const void* mxfp8_rows, int n_in, int64_t n, void* proxy, vo
     const auto s = (cudaStream_t) stream;
     if (n_in == 2048) vproxy_pack_dispatch<2048>(mxfp8_rows, n, proxy, s);
     else if (n_in == 3072) vproxy_pack_dispatch<3072>(mxfp8_rows, n, proxy, s);
-    else vproxy_pack_dispatch<4096>(mxfp8_rows, n, proxy, s);
+    else if (n_in == 4096) vproxy_pack_dispatch<4096>(mxfp8_rows, n, proxy, s);
+    else vproxy_pack_dispatch<5632>(mxfp8_rows, n, proxy, s);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "mx_vproxy_pack: %s", cudaGetErrorString(e));
@@ -807,7 +812,8 @@ void mx_vhead_score(const void* proxy, const void* x_q8_1, float* y, int n_in, i
     VScratch* vs = (VScratch*) scratch;
     if (n_in == 2048) vscore_dispatch<2048>(proxy, x_q8_1, y, n_out, ld, ncols, vs, col_from, s, depth);
     else if (n_in == 3072) vscore_dispatch<3072>(proxy, x_q8_1, y, n_out, ld, ncols, vs, col_from, s, depth);
-    else vscore_dispatch<4096>(proxy, x_q8_1, y, n_out, ld, ncols, vs, col_from, s, depth);
+    else if (n_in == 4096) vscore_dispatch<4096>(proxy, x_q8_1, y, n_out, ld, ncols, vs, col_from, s, depth);
+    else vscore_dispatch<5632>(proxy, x_q8_1, y, n_out, ld, ncols, vs, col_from, s, depth);
     vhead_check("mx_vhead_score");
 }
 
@@ -821,7 +827,8 @@ void mx_vhead_rescore(const void* weights, const void* x_q8_1, float* y, int n_i
     const VScratch* vs = (const VScratch*) scratch;
     if (n_in == 2048) vrescore_launch<2048>(weights, x_q8_1, y, n_out, ld, ncols, vs, col_from, s);
     else if (n_in == 3072) vrescore_launch<3072>(weights, x_q8_1, y, n_out, ld, ncols, vs, col_from, s);
-    else vrescore_launch<4096>(weights, x_q8_1, y, n_out, ld, ncols, vs, col_from, s);
+    else if (n_in == 4096) vrescore_launch<4096>(weights, x_q8_1, y, n_out, ld, ncols, vs, col_from, s);
+    else vrescore_launch<5632>(weights, x_q8_1, y, n_out, ld, ncols, vs, col_from, s);
     vhead_check("mx_vhead_rescore");
 }
 

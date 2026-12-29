@@ -1,5 +1,5 @@
 // include/basalt/kernels/mx_vhead.hpp - the two-stage MXFP8 verify head (2-bit int8 tensor-core proxy scoring + exact
-// MXFP8 tensor-core rescoring of rows near each column's top) for 1..64 columns at n_in = 2048, 3072, or 4096,
+// MXFP8 tensor-core rescoring of rows near each column's top) for 1..64 columns at n_in = 2048, 3072, 4096, or 5632,
 // bitwise equal on rescored rows to native_mxfp8_mmvq (type 46).
 #pragma once
 
@@ -11,7 +11,7 @@ namespace basalt::kernels {
 /// Widest column count mx_vhead accepts in a single call.
 inline constexpr int kMxVheadMaxCols = 64;
 
-/// The verify head's 2-bit copy of all n rows of an MXFP8 head (n_in in {2048, 3072, 4096}, n a multiple of 16),
+/// The verify head's 2-bit copy of all n rows of an MXFP8 head (n_in in {2048, 3072, 4096, 5632}, n a multiple of 16),
 /// fitted as head_proxy.cuh fits them and laid out for int8 tensor-core scoring.
 size_t mx_vproxy_bytes(int n_in, int64_t n);
 void mx_vproxy_pack(const void* mxfp8_rows, int n_in, int64_t n, void* proxy, void* stream);
