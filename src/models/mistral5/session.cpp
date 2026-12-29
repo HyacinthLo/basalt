@@ -12,6 +12,7 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
+#include "models/mistral5/scan_fork_plan.hpp"
 
 #include <algorithm>
 #include <exception>
@@ -54,22 +55,21 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     const int64_t prefix = std::max(att + (int64_t) 2 * R * g.head_dim, 2 * hidden);
     const int64_t front = std::max((int64_t) ((planes + 255) / 256 * 64), prefix);
     const int64_t tail = std::max({att, pairs, hidden});
-    const bool split = share && front % 64 == 0 && front + tail <= (int64_t) (proj / sizeof(float));
     // The router and MLP finish reading their inputs before their products write the hidden planes.
     // Keep xr beyond QKV and the MTP concat, before the final rows. The two indexer buffers then share xa.
-    const bool pack = split && prefix % 64 == 0 && prefix + hidden <= front && out % 64 == 0 && 2 * out <= hidden;
     // Once the experts have been combined their rows can hold the update. Keep it past both
     // the sparse attention output and the final rows, which can be live with the update.
     const int64_t offset = std::max(att, hidden), history = g.gdp.history_floats(R);
     const int64_t records = (int64_t) R * g.gdp.heads * (1 + g.gdp.n + g.gdp.rec_n());
-    const bool overlay = split && offset % 64 == 0 && offset + hidden <= tail && (hidden - records) % 64 == 0 &&
-                         std::max({history, out, hidden / 2}) + records <= hidden;
+    const WorkSplitPlan wsp =
+        plan_work_split(share, hidden, proj, planes, prefix, front, tail, out, offset, history, records);
+    const bool split = wsp.split, pack = wsp.pack, overlay = wsp.overlay;
     w.xa = f(hidden), w.xr = pack ? nullptr : f(hidden);
     if (!share) w.xf = f(hidden);
     w.upd = overlay ? nullptr : f(hidden), w.routed = f(hidden);
     auto temp = [&](int64_t n, float* reuse_row) { return share && n <= hidden ? reuse_row : f(n); };
     if (!share) w.hn = f(hidden);
-    w.proj = (float*) a(std::max(proj, planes));
+    w.proj = (float*) a(wsp.proj_bytes);
     if (pack && w.proj) w.xr = w.proj + prefix;
     if (share) w.xf = w.xr;
     // The last read of xa is the decay projection. The convolution history dies before the scan writes go.

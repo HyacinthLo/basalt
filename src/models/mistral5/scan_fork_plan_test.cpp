@@ -146,12 +146,71 @@ void test_host_kv_loan() {
     check(kv_stage_loan_bytes(UINT64_MAX, 1, pool, 0) == 0, "reject alignment overflow");
 }
 
+void test_work_split() {
+    using basalt::models::mistral5::WorkSplitPlan;
+    using basalt::models::mistral5::plan_work_split;
+    constexpr int64_t kMiB = 1ll << 20;
+    const auto mx_act_bytes = [](int64_t rows, int64_t cols) -> size_t {
+        return (size_t) rows * (size_t) cols + (((size_t) rows * (size_t) (cols / 32) + 15) & ~size_t(15));
+    };
+    const auto run_geom = [&](int64_t E, int64_t n_head, int64_t head_dim, int64_t idx_heads, int64_t idx_dim,
+                              int64_t gdp_heads, int64_t n_used, int64_t n_latent, int64_t n_ff_exp, int64_t n_ff,
+                              int64_t R, bool share) {
+        const int64_t conv_cols = gdp_heads * (128 + 3 * 128 + 3 * 64);
+        const int64_t out_cols = gdp_heads * 64;
+        const int64_t pw = std::max<int64_t>({conv_cols + out_cols, n_head * head_dim + 2 * head_dim, 2 * E});
+        const int64_t hidden = R * E;
+        const size_t proj = (size_t) R * (size_t) pw * sizeof(float);
+        const size_t planes = std::max(mx_act_bytes(R * n_used, n_ff_exp), mx_act_bytes(R, n_ff));
+        const int64_t att = R * n_head * head_dim, idx = R * idx_heads * idx_dim;
+        const int64_t out = std::max(R * out_cols, idx), pairs = R * n_used * n_latent;
+        const int64_t prefix = std::max(att + 2 * R * head_dim, 2 * hidden);
+        const int64_t front = std::max((int64_t) ((planes + 255) / 256 * 64), prefix);
+        const int64_t tail = std::max({att, pairs, hidden});
+        const int64_t offset = std::max(att, hidden);
+        const int64_t history = ((R + 31) / 32) * 3 * conv_cols;
+        const int64_t records = R * gdp_heads * (1 + 3 + 16);
+        return plan_work_split(share, hidden, proj, planes, prefix, front, tail, out, offset, history, records);
+    };
+
+    // Nano (E=3072, 24 GDP heads, LT=768, ff_exp=4096): split/pack/overlay with zero proj expansion.
+    for (int64_t R : {512ll, 8192ll, 16384ll}) {
+        const WorkSplitPlan p = run_geom(3072, 16, 256, 4, 128, 24, 10, 768, 4096, 12288, R, true);
+        const size_t raw_proj = (size_t) R * 18432u * sizeof(float);
+        check(p.split && p.pack && p.overlay, "Nano enables split, pack, and overlay");
+        check(p.proj_bytes == raw_proj, "Nano keeps proj_bytes unexpanded");
+    }
+
+    // Flash (E=5632, 40 GDP heads, LT=1536, ff_exp=7168): modest proj expansion (+195 MiB at 16K) unlocks
+    // split/pack/overlay and saves >1.4 GiB in lay_work alone, plus inp_alias + scan_fork across all GDP layers.
+    for (int64_t R : {512ll, 8192ll, 16384ll}) {
+        const WorkSplitPlan shared = run_geom(5632, 32, 256, 8, 128, 40, 10, 1536, 7168, 22528, R, true);
+        const WorkSplitPlan unshared = run_geom(5632, 32, 256, 8, 128, 40, 10, 1536, 7168, 22528, R, false);
+        check(shared.split && shared.pack && shared.overlay, "Flash enables split, pack, and overlay");
+        check(!unshared.split && !unshared.pack && !unshared.overlay, "unshared budget leaves split off");
+        const size_t expand = shared.proj_bytes - unshared.proj_bytes;
+        const size_t freed = (size_t) R * (10 * 1536 + 2 * 5632) * sizeof(float);
+        check(freed > expand, "Flash split yields net VRAM savings");
+        if (R == 16384) {
+            check(expand == 195u * (size_t) kMiB, "Flash 16K proj expands by 195 MiB");
+            check(freed - expand == 1469u * (size_t) kMiB, "Flash 16K lay_work saves 1469 MiB net");
+        }
+    }
+
+    // Reject split when folding tail into proj would cost more than keeping conv separate.
+    {
+        const WorkSplitPlan bad = plan_work_split(true, 1024, 2048 * 4, 2048 * 4, 2048, 4096, 2048, 256, 1024, 2048, 64);
+        check(!bad.split && !bad.pack && !bad.overlay, "reject non-saving proj expansion");
+    }
+}
+
 }  // namespace
 
 int main() {
     test_host_kv_loan();
     test_placement_tiers();
     test_skip_cases();
+    test_work_split();
     if (g_fail != 0) return 1;
     std::printf("scan_fork_plan_test: ok\n");
     return 0;
