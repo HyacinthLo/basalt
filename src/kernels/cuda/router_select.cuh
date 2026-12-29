@@ -25,14 +25,14 @@ struct SelectScratch {
 // k-th score from below (k distinct experts reach it), so only experts at or above it can rank below k, and they are
 // ranked among themselves.
 // kPrior (--route-prior): the experts `held` holds gain `prior` on the score the rank is taken from; their weights stay s.
-template <bool kPrior, bool kSigmoid10 = false>
+template <bool kPrior, bool kSigmoid10 = false, bool kLogitBias = false>
 __device__ void router_select_token(const float* __restrict__ logits, const float* __restrict__ bias, int n_expert,
                                     int k, float scale, int gate, int32_t* __restrict__ ids, float* __restrict__ weights,
                                     SelectScratch& sh, const ResidentTabs& held, float prior) {
     if constexpr (kSigmoid10) {
         n_expert = 512;
         k = 10;
-        gate = (int) RouterGate::Sigmoid;
+        gate = kLogitBias ? (int) RouterGate::SigmoidLogitBias : (int) RouterGate::Sigmoid;
     }
     // the block is whole warps (blockDim.x = n_expert rounded up to 32); the threads past n_expert are padding that scores
     // -inf, is never read from the logits or the bias, and ranks behind every real expert
@@ -216,7 +216,7 @@ router_latent_kernel(const float* __restrict__ logits, const float* __restrict__
     }
 }
 
-template <bool kPrior, bool kSigmoid10 = false>
+template <bool kPrior, bool kSigmoid10 = false, bool kLogitBias = false>
 __global__ void router_select_kernel(const float* __restrict__ logits, const float* __restrict__ bias, int n_expert,
                                      int k, float scale, int gate, int32_t* __restrict__ ids, float* __restrict__ weights,
                                      ResidentTabs held, float prior) {
@@ -224,6 +224,6 @@ __global__ void router_select_kernel(const float* __restrict__ logits, const flo
     pdl_launch_dependents();
     __shared__ SelectScratch sh;
     const int t = blockIdx.x;
-    router_select_token<kPrior, kSigmoid10>(logits + (size_t) t * n_expert, bias, n_expert, k, scale, gate,
-                                            ids + (size_t) t * k, weights + (size_t) t * k, sh, held, prior);
+    router_select_token<kPrior, kSigmoid10, kLogitBias>(logits + (size_t) t * n_expert, bias, n_expert, k, scale, gate,
+                                                        ids + (size_t) t * k, weights + (size_t) t * k, sh, held, prior);
 }

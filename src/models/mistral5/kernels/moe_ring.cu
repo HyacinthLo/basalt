@@ -51,9 +51,11 @@ __device__ __forceinline__ void quantize_latent(const float* lat, Q81* q8, int i
 }
 
 // Block 0 forms the stable on-card expert plan (9-bit ballot radix count); other blocks quantize latent rows to q8_1.
-__global__ void __launch_bounds__(64) plan_q8_kernel(const int32_t* ids, int pairs, const unsigned long long* tab,
-                                                     const float* lat, Q81* q8, unsigned long long* ptr,
-                                                     int32_t* start, int32_t* ng, int32_t* dst, int32_t* tok) {
+__global__ void __launch_bounds__(64) plan_q8_kernel(const int32_t* ids, int pairs, int width,
+                                                     const unsigned long long* tab, const float* lat, Q81* q8,
+                                                     unsigned long long* ptr, int32_t* start, int32_t* ng,
+                                                     int32_t* dst, int32_t* tok) {
+    (void) width;
     bk::pdl_launch_dependents();
     bk::pdl_wait();
     const int t = threadIdx.x;
@@ -113,7 +115,7 @@ __global__ void __launch_bounds__(64) plan_q8_kernel(const int32_t* ids, int pai
 
 // 65-320 routes (rows 7..32): publish resident masks and 9 bit planes per warp, then ballot-count in stable order.
 template <int W>
-__global__ void __launch_bounds__(32 * W) plan_q8_wide_kernel(const int32_t* ids, int pairs,
+__global__ void __launch_bounds__(32 * W) plan_q8_wide_kernel(const int32_t* ids, int pairs, int width,
                                                               const unsigned long long* tab, const float* lat, Q81* q8,
                                                               unsigned long long* ptr, int32_t* start, int32_t* ng,
                                                               int32_t* dst, int32_t* tok) {
@@ -122,7 +124,7 @@ __global__ void __launch_bounds__(32 * W) plan_q8_wide_kernel(const int32_t* ids
     const int t = threadIdx.x;
     if (blockIdx.x != 0) {
         const int i = (blockIdx.x - 1) * (32 * W) + t;
-        if (i < (pairs / 10) * 768) quantize_latent(lat, q8, i);
+        if (i < (pairs / 10) * width) quantize_latent(lat, q8, i);
         return;
     }
     const int lane = t & 31, warp = t >> 5;
@@ -223,6 +225,12 @@ __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* _
             const int t = threadIdx.x;
             const float a = src[t], b = src[t + kRingThreads], c = src[t + 2 * kRingThreads];
             dst[t] = a, dst[t + kRingThreads] = b, dst[t + 2 * kRingThreads] = c;
+        } else if (width == 6 * kRingThreads) {
+            const int t = threadIdx.x;
+            const float a = src[t], b = src[t + kRingThreads], c = src[t + 2 * kRingThreads],
+                        d = src[t + 3 * kRingThreads], e = src[t + 4 * kRingThreads], f = src[t + 5 * kRingThreads];
+            dst[t] = a, dst[t + kRingThreads] = b, dst[t + 2 * kRingThreads] = c;
+            dst[t + 3 * kRingThreads] = d, dst[t + 4 * kRingThreads] = e, dst[t + 5 * kRingThreads] = f;
         } else {
             for (int c = threadIdx.x; c < width; c += kRingThreads) dst[c] = src[c];
         }
@@ -267,6 +275,13 @@ __global__ void __launch_bounds__(kRingThreads) moe_merge_kernel(const int32_t* 
         const int t = threadIdx.x;
         const float x = __ldcv(src + t), y = __ldcv(src + t + kRingThreads), z = __ldcv(src + t + 2 * kRingThreads);
         o[t] = x, o[t + kRingThreads] = y, o[t + 2 * kRingThreads] = z;
+    } else if (width == 6 * kRingThreads) {
+        const int t = threadIdx.x;
+        const float x0 = __ldcv(src + t), x1 = __ldcv(src + t + kRingThreads),
+                    x2 = __ldcv(src + t + 2 * kRingThreads), x3 = __ldcv(src + t + 3 * kRingThreads),
+                    x4 = __ldcv(src + t + 4 * kRingThreads), x5 = __ldcv(src + t + 5 * kRingThreads);
+        o[t] = x0, o[t + kRingThreads] = x1, o[t + 2 * kRingThreads] = x2;
+        o[t + 3 * kRingThreads] = x3, o[t + 4 * kRingThreads] = x4, o[t + 5 * kRingThreads] = x5;
     } else {
         for (int c = threadIdx.x; c < width; c += kRingThreads) o[c] = __ldcv(src + c);
     }
@@ -274,13 +289,14 @@ __global__ void __launch_bounds__(kRingThreads) moe_merge_kernel(const int32_t* 
 
 }  // namespace
 
-void moe_plan_q8(const int32_t* ids, int rows, const unsigned long long* tab, const float* lat, void* q8,
+void moe_plan_q8(const int32_t* ids, int rows, int width, const unsigned long long* tab, const float* lat, void* q8,
                  unsigned long long* ptr, int32_t* start, int32_t* ng, int32_t* dst, int32_t* tok, void* stream) {
     if (rows <= 0) return;
     if (rows > 32) basalt::throw_runtime("mistral5 moe_plan_q8: rows > 32");
+    if (width <= 0 || width % 64 != 0) basalt::throw_runtime("mistral5 moe_plan_q8: width must be a positive multiple of 64");
     const auto launch = [&](auto kernel, int warps) {
-        const int blocks = 1 + (rows * 24 + warps - 1) / warps;
-        bk::launch_pdl(kernel, dim3(blocks), dim3(32 * warps), 0, (cudaStream_t) stream, ids, rows * 10, tab, lat,
+        const int blocks = 1 + (rows * (width / 32) + warps - 1) / warps;
+        bk::launch_pdl(kernel, dim3(blocks), dim3(32 * warps), 0, (cudaStream_t) stream, ids, rows * 10, width, tab, lat,
                        static_cast<Q81*>(q8), ptr, start, ng, dst, tok);
     };
     if (rows <= 6) launch(plan_q8_kernel, 2);

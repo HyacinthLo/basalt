@@ -244,6 +244,69 @@ bool bf16_logits() {
     return cudaGetLastError() == cudaSuccess;
 }
 
+// 5632-wide BF16 gate across stream (1..5), register-staged (6..16), and xreg (17..70) paths, plus 512x10 SigmoidLogitBias.
+bool bf16_logits_5632() {
+    constexpr int E = 5632, NE = 512, K = 10, T = 70;
+    RouterArgs a;
+    a.n_embd = E, a.n_expert = NE, a.k = K, a.gate = RouterGate::SigmoidLogitBias, a.weight_scale = 1.f;
+    std::mt19937 rng(5632);
+    auto sample = [&] { return ((int) (rng() >> 8) - 8388608) / 8388608.f; };
+    std::vector<float> gate((size_t) NE * E), x((size_t) T * E), bias(NE);
+    std::vector<uint16_t> codes(gate.size());
+    for (size_t i = 0; i < gate.size(); ++i) {
+        const float v = sample() / 32.f;
+        uint32_t u;
+        std::memcpy(&u, &v, sizeof(u));
+        u &= 0xffff0000u;
+        codes[i] = (uint16_t) (u >> 16);
+        std::memcpy(&gate[i], &u, sizeof(u));
+    }
+    for (float& v : x) v = sample();
+    for (float& v : bias) v = sample() * 0.25f;
+    Dev<float> dx(x), dw(gate), db(bias), y((size_t) NE * T), ref((size_t) NE * T), rw((size_t) T * K);
+    Dev<uint16_t> w(codes);
+    Dev<int32_t> ids((size_t) T * K);
+    router_logits(dx.p, dw.p, T, a, ref.p, nullptr);
+    router_logits_bf16(dx.p, w.p, T, a, y.p, nullptr);
+    const auto expected = ref.down((size_t) NE * T), actual = y.down((size_t) NE * T);
+    if (std::memcmp(actual.data(), expected.data(), actual.size() * sizeof(float)) != 0) return false;
+    double max_abs = 0.;
+    for (int t : {0, 1, T - 1})
+        for (int e = 0; e < NE; ++e) {
+            double sum = 0.;
+            for (int i = 0; i < E; ++i) sum += (double) x[(size_t) t * E + i] * gate[(size_t) e * E + i];
+            max_abs = std::max(max_abs, std::fabs(sum - actual[(size_t) t * NE + e]));
+        }
+    if (max_abs > 1e-4) return false;
+    for (int n : {1, 2, 3, 4, 5, 6, 8, 16, 17, 32, 64, 70}) {
+        const int off = T - n;
+        cudaMemset(y.p, 0xff, (size_t) n * NE * sizeof(float));
+        router_logits_bf16(dx.p + (size_t) off * E, w.p, n, a, y.p, nullptr);
+        if (std::memcmp(y.down((size_t) n * NE).data(), expected.data() + (size_t) off * NE,
+                        (size_t) n * NE * sizeof(float)) != 0)
+            return false;
+    }
+    // 512x10 SigmoidLogitBias fast selection including exact ties and NaNs.
+    std::vector<float> sl = expected;
+    std::fill_n(sl.data(), NE, 0.25f);
+    for (int e = 0; e < NE; e += 11) sl[(size_t) NE + e] = NAN;
+    std::fill_n(sl.data() + 2 * NE, NE, NAN);
+    Dev<float> dsl(sl);
+    router_select(dsl.p, db.p, T, a, ids.p, rw.p, nullptr);
+    if (cudaGetLastError() != cudaSuccess) return false;
+    const auto h_ids = ids.down((size_t) T * K);
+    const auto h_w = rw.down((size_t) T * K);
+    for (int t = 0; t < T; ++t) {
+        const Pick want = host_pick(sl.data() + (size_t) t * NE, bias.data(), a);
+        for (int j = 0; j < K; ++j) {
+            if (h_ids[(size_t) t * K + j] != want.ids[j]) return false;
+            if (t != 2 && std::fabs(h_w[(size_t) t * K + j] - want.w[j]) > 2e-5) return false;
+        }
+    }
+    std::printf("BF16 router 5632 + SigmoidLogitBias 512x10: ok\n");
+    return cudaGetLastError() == cudaSuccess;
+}
+
 }  // namespace
 
 int main() {
@@ -253,7 +316,7 @@ int main() {
         std::printf("router_geometry_test: no CUDA device, skipped\n");
         return 77;
     }
-    if (!test_select() || !bf16_logits()) return 1;
+    if (!test_select() || !bf16_logits() || !bf16_logits_5632()) return 1;
     // A bias smaller than half an ulp leaves the eighth place tied. One ulp breaks the tie.
     {
         constexpr int NE = 384, K = 8;
