@@ -141,6 +141,30 @@ void test_decode_plan() {
     });
     check(p.size == layer && p.reserved == (1u << 2) && p.copies.size() == 2,
           "already resident draft, skip partly pinned layer without reserving it");
+
+    // 37-layer Flash (draft = 36 > 31): exercises 64-bit layer masks and dynamic draft layer.
+    constexpr int flash_draft = 36;
+    constexpr uint64_t flash_blob = 12255232, flash_layer = 2 * flash_blob + pad;
+    DecodePlan fp;
+    fp.build(flash_blob, pad, 3 * flash_layer, two_missing, flash_draft);
+    check(fp.size == 3 * flash_layer && fp.copies.size() == 6, "Flash reserves draft 36 plus layers 1 and 2");
+    check(fp.reserved == ((uint64_t{1} << flash_draft) | (uint64_t{1} << 1) | (uint64_t{1} << 2)),
+          "Flash mask holds bit 36 alongside early layers");
+    check(DecodePlan::has(fp.reserved, flash_draft) && !DecodePlan::has(fp.reserved, 64),
+          "64-bit DecodePlan::has handles bit 36 and rejects >= 64");
+    fp.publish(2);
+    check(fp.ready == (uint64_t{1} << flash_draft), "Flash publishes draft layer 36 independently");
+    fp.publish(4);
+    fp.publish(6);
+    check(fp.ready == fp.reserved, "Flash publishes all reserved layers");
+
+    // When Flash draft layer 36 is already 100% resident on card, early layers 1 and 2 still fill spare VRAM.
+    DecodePlan fp2;
+    fp2.build(flash_blob, pad, 2 * flash_layer, [&](int l, int e) {
+        return l == flash_draft ? DecodePlan::Source{true, nullptr} : two_missing(l, e);
+    }, flash_draft);
+    check(fp2.size == 2 * flash_layer && fp2.reserved == ((uint64_t{1} << 1) | (uint64_t{1} << 2)),
+          "Flash with resident draft 36 reserves full early layers 1 and 2");
 }
 
 }  // namespace

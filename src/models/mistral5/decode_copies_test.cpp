@@ -62,7 +62,7 @@ struct FakeBackend {
     int log_calls = 0;
     size_t last_log_experts = 0;
     uint64_t last_log_bytes = 0;
-    uint32_t last_log_mask = 0;
+    uint64_t last_log_mask = 0;
 
     void settle_tier() { ++settle_calls; }
     bool tier_failed() const { return failed; }
@@ -110,7 +110,7 @@ struct FakeBackend {
         return CopyAlloc::Ok;
     }
 
-    void log_started(size_t experts, uint64_t bytes, uint32_t reserved) {
+    void log_started(size_t experts, uint64_t bytes, uint64_t reserved) {
         ++log_calls;
         last_log_experts = experts;
         last_log_bytes = bytes;
@@ -720,6 +720,105 @@ void test_error_paths() {
     }
 }
 
+void test_flash_37_layer_lifecycle() {
+    constexpr int kFlashDraft = 36;
+    constexpr int kFlashLayers = kFlashDraft + 1;
+    constexpr uint64_t kFlashBlob = 12255232;   // 1536 x 7168 MXFP4 up + down (256-byte aligned)
+
+    {
+        auto c = valid_config(1);
+        c.n_moe = kFlashDraft;
+        c.n_layers = kFlashLayers;
+        c.blob_bytes = kFlashBlob;
+        CHECK(decode_copies_eligible(c), "single-slot Flash (37 layers) is eligible");
+        c.n_moe = DecodePlan::kMaxLayers;
+        c.n_layers = DecodePlan::kMaxLayers + 1;
+        CHECK(!decode_copies_eligible(c), "layer count past 64-bit mask is rejected");
+    }
+
+    struct FlashBackend {
+        uint64_t free_vram = 0;
+        uint64_t floor = 512 * kMiB;
+        int resident_main = 312;   // 200 missing experts/layer (~2.34 GiB/layer)
+        bool draft_resident = false;
+        uint8_t dummy_ram[kFlashLayers] = {};
+        uint64_t last_mask = 0;
+        uint8_t* ptr = nullptr;
+        uint64_t alloc_b = 0;
+        void settle_tier() {}
+        bool tier_failed() const { return false; }
+        uint64_t closed_wanted() const { return 0; }
+        uint64_t free_floor() const { return floor; }
+        bool query_free_vram(uint64_t& out) const { out = free_vram; return true; }
+        DecodePlan::Source locate(int l, int e) const {
+            if (l == kFlashDraft && draft_resident) return {true, nullptr};
+            if (e < resident_main) return {true, nullptr};
+            return {false, &dummy_ram[l]};
+        }
+        bool ensure_stream(std::string&) { return true; }
+        CopyAlloc alloc_buffer(uint64_t b, uint8_t*& out) {
+            if (b > free_vram) return CopyAlloc::Oom;
+            ptr = reinterpret_cast<uint8_t*>(uintptr_t{0x200000000ull});
+            alloc_b = b;
+            free_vram -= b;
+            out = ptr;
+            return CopyAlloc::Ok;
+        }
+        void log_started(size_t, uint64_t, uint64_t mask) { last_mask = mask; }
+        CopyQuery query_copy_stream() const { return CopyQuery::Ready; }
+        bool copy_expert_async(uint8_t* dst, const uint8_t* src, uint64_t b) const { return dst && src && b == kFlashBlob; }
+        bool zero_pad_async(uint8_t* dst, uint64_t b) const { return dst && b == kPad; }
+        bool sync_and_free(uint8_t* p) {
+            if (p != ptr) return false;
+            free_vram += alloc_b;
+            ptr = nullptr;
+            alloc_b = 0;
+            return true;
+        }
+    };
+
+    const uint64_t layer_b = 200ull * kFlashBlob + kPad;
+    std::string err;
+
+    // Case 1: Flash with un-resident draft layer 36 + 1 early layer -> bit 36 published cleanly.
+    {
+        FlashBackend bk;
+        bk.free_vram = bk.floor + kDecodeCopiesGuard + 2 * layer_b;
+        DecodeCopiesState st;
+        st.enable(kFlashBlob, kPad, kFlashDraft);
+        for (int w = 0; w < DecodePlan::kDelay; ++w) CHECK(st.advance(bk, err), "flash warmup");
+        const uint64_t want = (uint64_t{1} << kFlashDraft) | (uint64_t{1} << 1);
+        CHECK(st.active() && st.reserved() == want && bk.last_mask == want, "flash reserves layer 36 and layer 1");
+        while (st.pending()) {
+            CHECK(st.submit(bk, err), "flash submit");
+            CHECK(st.advance(bk, err), "flash advance");
+        }
+        CHECK(st.ready() == want && st.epoch() == 2, "flash publishes both layers with 64-bit mask");
+        CHECK(st.get(kFlashDraft, 312) == st.data(), "flash layer 36 pointer resolves");
+        CHECK(st.get(1, 312) == st.data() + layer_b, "flash layer 1 pointer resolves past layer 36 pad");
+        CHECK(st.release(bk, err) && !st.active() && st.epoch() == 3, "flash release bumps epoch");
+    }
+
+    // Case 2: Flash with 100% resident MTP draft -> 2 full early layers (1, 2) fill spare VRAM.
+    {
+        FlashBackend bk;
+        bk.draft_resident = true;
+        bk.free_vram = bk.floor + kDecodeCopiesGuard + 2 * layer_b;
+        DecodeCopiesState st;
+        st.enable(kFlashBlob, kPad, kFlashDraft);
+        for (int w = 0; w < DecodePlan::kDelay; ++w) CHECK(st.advance(bk, err), "flash resident-mtp warmup");
+        const uint64_t want = (uint64_t{1} << 1) | (uint64_t{1} << 2);
+        CHECK(st.active() && st.reserved() == want && st.size() == 2 * layer_b,
+              "flash with resident MTP reserves 2 full early layers (1, 2)");
+        while (st.pending()) {
+            CHECK(st.submit(bk, err), "flash resident-mtp submit");
+            CHECK(st.advance(bk, err), "flash resident-mtp advance");
+        }
+        CHECK(st.ready() == want && st.get(2, 511) == st.data() + layer_b + 199ull * kFlashBlob,
+              "flash early layers 1 and 2 publish completely");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -733,6 +832,7 @@ int main() {
     test_tight_vram_rearm_and_oom();
     test_epoch_and_graph_invalidation();
     test_error_paths();
+    test_flash_37_layer_lifecycle();
     std::printf(g_fail ? "mistral5_decode_copies_test: FAIL (%d)\n" : "mistral5_decode_copies_test: PASS\n", g_fail);
     return g_fail ? 1 : 0;
 }

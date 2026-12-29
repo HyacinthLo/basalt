@@ -58,9 +58,9 @@ class DecodeCopies {
             }
             return CopyAlloc::Ok;
         }
-        void log_started(size_t experts, uint64_t bytes, uint32_t reserved) const {
-            basalt::log::info("basalt mistral5", "decode copies: %zu experts, %.1f MiB, layer mask 0x%x",
-                              experts, bytes / 1048576.0, reserved);
+        void log_started(size_t experts, uint64_t bytes, uint64_t reserved) const {
+            basalt::log::info("basalt mistral5", "decode copies: %zu experts, %.1f MiB, layer mask 0x%llx",
+                              experts, bytes / 1048576.0, (unsigned long long) reserved);
         }
         CopyQuery query_copy_stream() const {
             const auto rc = cudaStreamQuery(copy);
@@ -99,14 +99,14 @@ public:
         if (uint8_t* data = state_.data()) cudaFree(data);
     }
 
-    void enable(uint64_t bytes) { state_.enable(bytes, kPad); }
+    void enable(uint64_t bytes, int draft_layer = DecodePlan::kDraft) { state_.enable(bytes, kPad, draft_layer); }
     bool active() const { return state_.active(); }
     uint64_t size() const { return state_.size(); }
     uint64_t epoch() const { return state_.epoch(); }
     void new_request() { state_.new_request(); }
     void rearm() { state_.rearm(); }
     bool held(int l) const { return state_.held(l); }
-    uint32_t ready() const { return state_.ready(); }
+    uint64_t ready() const { return state_.ready(); }
     const uint8_t* get(int l, int e) const { return state_.get(l, e); }
 
     bool advance(core::ExpertTier& tier, std::string& err) {

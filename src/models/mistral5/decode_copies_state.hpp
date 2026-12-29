@@ -32,7 +32,7 @@ struct DecodeCopiesConfig {
 /// Whether optional decode copies may borrow spare VRAM above the tier floor.
 inline bool decode_copies_eligible(const DecodeCopiesConfig& c) {
     return c.automatic && c.slots >= 1 && c.mtp && !c.has_peer && !c.has_file_spill && !c.integrated &&
-           c.n_layers == DecodePlan::kDraft + 1 && c.n_moe == DecodePlan::kDraft &&
+           c.n_moe > 0 && c.n_moe < DecodePlan::kMaxLayers && c.n_layers == c.n_moe + 1 &&
            c.n_expert == DecodePlan::kExperts && c.blob_bytes > 0 && c.blob_bytes % 256 == 0 && c.uniform_blobs;
 }
 
@@ -63,6 +63,7 @@ class DecodeCopiesState {
     uint8_t* data_ = nullptr;
     uint64_t bytes_ = 0;
     uint64_t pad_ = 0;
+    int draft_layer_ = DecodePlan::kDraft;
     size_t sent_ = 0;
     bool pending_ = false;
     uint64_t epoch_ = 0;
@@ -79,7 +80,7 @@ class DecodeCopiesState {
         const uint64_t room = decode_copies_room(free, ops.free_floor(), false, 0);
         if (!room) return true;
         DecodePlan next;
-        next.build(bytes_, pad_, room, [&](int layer, int expert) { return ops.locate(layer, expert); });
+        next.build(bytes_, pad_, room, [&](int layer, int expert) { return ops.locate(layer, expert); }, draft_layer_);
         if (!next.size) return true;
         if (!ops.ensure_stream(err)) return false;
         const CopyAlloc rc = ops.alloc_buffer(next.size, data_);
@@ -92,7 +93,7 @@ class DecodeCopiesState {
             err = "cannot allocate decode copies";
             return false;
         }
-        table_.assign(DecodePlan::kExperts * (DecodePlan::kDraft + 1), nullptr);
+        table_.assign((size_t) DecodePlan::kExperts * (size_t) (draft_layer_ + 1), nullptr);
         plan_ = std::move(next);
         ops.log_started(plan_.copies.size(), plan_.size, plan_.reserved);
         return true;
@@ -101,9 +102,10 @@ class DecodeCopiesState {
 public:
     static constexpr int kBatch = 48;
 
-    void enable(uint64_t bytes, uint64_t pad) {
+    void enable(uint64_t bytes, uint64_t pad, int draft_layer = DecodePlan::kDraft) {
         bytes_ = bytes;
         pad_ = pad;
+        draft_layer_ = draft_layer;
     }
     bool enabled() const { return bytes_ != 0; }
     bool active() const { return data_ != nullptr; }
@@ -125,8 +127,8 @@ public:
     }
 
     bool held(int l) const { return DecodePlan::has(plan_.reserved, l); }
-    uint32_t reserved() const { return plan_.reserved; }
-    uint32_t ready() const { return plan_.ready; }
+    uint64_t reserved() const { return plan_.reserved; }
+    uint64_t ready() const { return plan_.ready; }
     const uint8_t* get(int l, int e) const {
         return DecodePlan::has(ready(), l) ? table_[(size_t) l * DecodePlan::kExperts + e] : nullptr;
     }
@@ -143,7 +145,7 @@ public:
                 err = "decode copy stream failed";
                 return false;
             }
-            const uint32_t before = plan_.ready;
+            const uint64_t before = plan_.ready;
             plan_.publish(sent_);
             if (plan_.ready != before) ++epoch_;
         }

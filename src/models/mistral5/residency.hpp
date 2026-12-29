@@ -31,7 +31,7 @@ bool finish_peer_window(Window& w, Stream stream) {
 // Sustained decode layer copies. Finish the drafter first, then the early layers most often
 // waiting for the CPU. A layer must fit in full, including its read-ahead pad.
 struct DecodePlan {
-    static constexpr int kExperts = 512, kDraft = 28;
+    static constexpr int kExperts = 512, kMaxLayers = 64, kDraft = 28;
     static constexpr int kDelay = 8;
     struct Source {
         bool resident;
@@ -44,15 +44,17 @@ struct DecodePlan {
     };
     std::vector<Copy> copies;
     uint64_t size = 0;
-    uint32_t reserved = 0, ready = 0;
+    uint64_t reserved = 0, ready = 0;
     int age = 0;
 
     bool due() { return age < kDelay && ++age == kDelay; }
-    static bool has(uint32_t mask, int l) { return (unsigned) l < 32 && (mask & (1u << l)); }
+    static bool has(uint64_t mask, int l) { return (unsigned) l < (unsigned) kMaxLayers && ((mask & (uint64_t{1} << l)) != 0); }
 
     template<class Locate>
-    void build(uint64_t bytes, uint64_t pad, uint64_t room, Locate locate) {
-        for (int l : {kDraft, 1, 2, 4, 0}) {
+    void build(uint64_t bytes, uint64_t pad, uint64_t room, Locate locate, int draft = kDraft) {
+        if (draft <= 0 || draft >= kMaxLayers) return;
+        for (int l : {draft, 1, 2, 4, 0}) {
+            if (l != draft && l >= draft) continue;
             const size_t first = copies.size();
             uint64_t end = size;
             bool fits = true;
@@ -66,10 +68,10 @@ struct DecodePlan {
             if (copies.size() == first && fits) continue;
             if (!fits || room - end < pad) {
                 copies.resize(first);
-                if (l == kDraft) return;
+                if (l == draft) return;
                 continue;
             }
-            reserved |= 1u << l;
+            reserved |= uint64_t{1} << l;
             size = end + pad;
         }
     }
@@ -80,7 +82,7 @@ struct DecodePlan {
     }
 
     void publish(size_t sent) {
-        if (end_layer(sent)) ready |= 1u << copies[sent - 1].layer;
+        if (end_layer(sent)) ready |= uint64_t{1} << copies[sent - 1].layer;
     }
 };
 

@@ -48,7 +48,7 @@ struct TierExperts::Impl {
     std::vector<const uint8_t*> blob;    // [layer * n_expert + e] the host blob of an expert off the card (visit_reads: unused)
     bool tables = false;
     DecodeCopies copies;
-    uint32_t log_copies = 0;   // the published layers seen by the pending window
+    uint64_t log_copies = 0;   // the published layers seen by the pending window
     int64_t copy_hits = 0;
     uint64_t seen_copies_epoch = 0;
     // the tier's own tables as the last rebuild read them. The places an expert has change in them, except the card slots'
@@ -507,7 +507,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     const DecodeCopiesConfig copy_cfg{automatic, m.slots(), m.mtp() != nullptr, tier.peer() != nullptr,
                                       tier.spill().experts != 0, core::current_device_integrated(), n_layers, g.n_moe,
                                       g.n_expert, copy_blob, uniform_blobs};
-    if (decode_copies_eligible(copy_cfg)) p.copies.enable(copy_blob);
+    if (decode_copies_eligible(copy_cfg)) p.copies.enable(copy_blob, g.n_moe);
     // the hand-off stays up even with every expert on the card: SLEEP gives the card's copies back
     p.server = std::thread([&p] { p.serve(); });
     if (!p.off)
