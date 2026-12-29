@@ -228,6 +228,11 @@ int main() {
         // Unaligned loan_pool with Loan -> Owned keeps after_fork <= fp.untouched and 256B aligned.
         run_chain(true, false, xq_off + ex_n + 137, 0, tc_own, ScanForkMode::Loan, GdpTcMode::Owned,
                   "Loan+Owned unaligned");
+        // Adaptive strip-chunk fallback when full 128 chunks do not fit.
+        expect(gdp_tc_fit_chunks(128, 40, gdp_tc_strip_bytes(40, 128)) == 128, "fit_chunks exact 128");
+        expect(gdp_tc_fit_chunks(128, 40, gdp_tc_strip_bytes(40, 64) + 12345) == 64, "fit_chunks rounds down to multiple of 8");
+        expect(gdp_tc_fit_chunks(128, 40, gdp_tc_strip_bytes(40, 8)) == 8, "fit_chunks min 8");
+        expect(gdp_tc_fit_chunks(128, 40, gdp_tc_strip_bytes(40, 8) - 1) == 0, "fit_chunks below min returns 0");
     }
 
     if (g_fail) {

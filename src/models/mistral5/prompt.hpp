@@ -215,7 +215,8 @@ public:
 
 private:
     static constexpr uint64_t kBlasWorkspace = 32ull << 20;
-    bool alloc_gdp_tc_buf(bool protect, uint64_t loan_pool, uint64_t margin, uint64_t& untouched, std::string& err);
+    uint64_t gdp_tc_reserve_bytes(int rows) const;
+    bool alloc_gdp_tc_buf(bool protect, bool loan_ok, uint64_t loan_pool, uint64_t margin, uint64_t& untouched, std::string& err);
     void log_gdp_tc_summary();
     void mx8_planes(const Mx8& m, const void* planes, int rows, float* y, cudaStream_t st);
     void gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, const uint16_t* x, int rows, float* y, int64_t ld_y,
@@ -373,7 +374,7 @@ private:
     bool link_locked_ = true;                       // from page-locked memory or not,
     bool all_locked_ = true;                        // the driver page-locked every layer that has an expert off the card,
     double job_ms_ = 0, cold_job_ms_ = 0, units_ = 0;   // the pool's a full job (startup probe until live batches run; units_: those of its turn),
-    double card_ms_ = 0, card_rows_ = 0;            // and the card's a layer until its choices are back, over as many rows
+    double card_ms_ = 0, card_rows_ = 0, cold_card_ms_ = -1;  // and the card's a layer until its choices are back, over as many rows
     double pass_ms_ = 0;                            // the least a row and layer took in a pass: the card's part is not longer
     cudaEvent_t pass_ev_[2] = {nullptr, nullptr};   // around a pass's layers,
     bool pass_timed_ = false;                       // whether the first is recorded,

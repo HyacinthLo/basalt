@@ -70,7 +70,21 @@ void PromptPath::routed_measure() {
         cudaEventCreate(&link_ev_[0]) == cudaSuccess && cudaEventCreate(&link_ev_[1]) == cudaSuccess) {
         copy_ms_.probed((double) m_.pack().experts[0].blob_bytes / (gbps * 1e6), all_locked_ ? 0 : held_copy_ms());
         cold_job_ms_ = probe_pool_job_ms();
+        int sm_count = 0, clock_khz = 0;
+        if (cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, m_.device()) == cudaSuccess &&
+            cudaDeviceGetAttribute(&clock_khz, cudaDevAttrClockRate, m_.device()) == cudaSuccess) {
+            cold_card_ms_ = routed_cold_card_ms(m_.dense_bytes(), g.n_moe, sm_count, clock_khz);
+        } else {
+            (void) cudaGetLastError();
+        }
         choices_.open(g.n_moe, g.n_expert, g.n_used);
+        if (m_.tier()->has_profile()) {
+            std::vector<int> ranks((size_t) g.n_expert);
+            for (int l = 0; l < g.n_moe; ++l) {
+                for (int r = 0; r < g.n_expert; ++r) ranks[(size_t) r] = m_.tier()->ranked(l, r);
+                choices_.seed_ranks(l, ranks.data(), g.n_expert);
+            }
+        }
     } else {
         cudaGetLastError();
         copy_ms_.probed(-1, 0);
@@ -244,7 +258,7 @@ bool PromptPath::routed_pays(int rows) {
         copies += n * copy_ms;
     }
     // a few rows cost more each than many: a pass's time bounds the reads longer than the routed ones before
-    double card = card_rows_ > 0 ? card_ms_ / card_rows_ : pass_ms_ > 0 ? pass_ms_ : -1;
+    double card = card_rows_ > 0 ? card_ms_ / card_rows_ : pass_ms_ > 0 ? pass_ms_ : cold_card_ms_ > 0 ? cold_card_ms_ : -1;
     if (pass_ms_ > 0 && rows > card_rows_) card = std::min(card, pass_ms_);
     if (card > 0) card *= (double) rows * g.n_moe;
     judged_ = mistral5::routed_pays(split, card, copies);
@@ -409,8 +423,24 @@ void PromptPath::experts_routed(int l, const float* lat, const int32_t* ids, int
         // (a system out of threads runs it when the merge asks for it)
         cpu_fut_ = std::async(std::launch::async | std::launch::deferred, [this, f, pool, rows, LT] {
             const auto t = std::chrono::steady_clock::now();
-            for (int r = 0; r < rows; ++r)
-                if (quant_[(size_t) r]) bk::cpu::native_quant_act(*f, lat_h_ + (size_t) r * LT, acts_ + (size_t) r * act_stride_);
+            constexpr int kQChunk = 16;
+            struct QuantCtx {
+                const bk::cpu::NativeFmt* f;
+                const char* quant;
+                const float* lat;
+                uint8_t* acts;
+                size_t stride;
+                int rows, lt;
+            } qctx{f, quant_.data(), lat_h_, acts_, act_stride_, rows, LT};
+            auto qfn = [](void* p, int blk) {
+                const auto& q = *static_cast<const QuantCtx*>(p);
+                const int end = std::min(q.rows, (blk + 1) * kQChunk);
+                for (int r = blk * kQChunk; r < end; ++r)
+                    if (q.quant[r]) bk::cpu::native_quant_act(*q.f, q.lat + (size_t) r * q.lt, q.acts + (size_t) r * q.stride);
+            };
+            const int nblk = (rows + kQChunk - 1) / kQChunk;
+            if (rows >= 128) pool->parallel_for(nblk, qfn, &qctx);
+            else for (int b = 0; b < nblk; ++b) qfn(&qctx, b);
             pool->run_split_multi_native(*f, jobs_.data(), (int) jobs_.size());
             return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
         });

@@ -157,6 +157,27 @@ int main() {
     check(near(routed_cold_job_ms(20.0, 1200000000, 12000000, 0.12), 0.2), "live decode pool throughput overrides startup probe");
     check(near(routed_cold_job_ms(0.0, 0, 12000000, 0.0), 0.0), "missing live and probed timings disable routed reads");
 
+    // profile-seeded cold prior reflects resident hot experts and cold_card_ms unlocks 4K routed read while keeping 16K on full pass
+    {
+        RoutedChoices seeded;
+        seeded.open(1, NE, K);
+        std::vector<int> ranks(NE);
+        for (int r = 0; r < NE; ++r) ranks[(size_t) r] = r;
+        seeded.seed_ranks(0, ranks.data(), NE);
+        std::vector<uint8_t> off_flash(NE, 1);
+        for (int r = 0; r < 153; ++r) off_flash[(size_t) r] = 0;
+        const double card_ms = routed_cold_card_ms(15260000000ull, 36, 188, 2400000);
+        check(card_ms > 0.003 && card_ms < 0.010, "Flash cold_card_ms falls in plausible ms/row/layer range");
+        check(routed_cold_card_ms(0, 36, 188, 2400000) < 0.0, "zero dense_bytes returns negative cold_card_ms");
+        const RoutedSplit s4k = seeded.expect(0, off_flash.data(), 3737, 256, JOB, 0.206, 0.074);
+        const RoutedSplit s16k = seeded.expect(0, off_flash.data(), 14856, 256, JOB, 0.206, 0.074);
+        const double copies_full = 359 * 0.206;
+        check(routed_pays(routed_layer_ms(s4k, 0.206, 0.074), card_ms * 3737, copies_full),
+              "seeded Flash cold 4K chooses routed read");
+        check(!routed_pays(routed_layer_ms(s16k, 0.206, 0.074), card_ms * 14856, copies_full),
+              "seeded Flash cold 16K stays on full pass");
+    }
+
     if (failures) return 1;
     std::printf("mistral5 routed split: ok\n");
     return 0;

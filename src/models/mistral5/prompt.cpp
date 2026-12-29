@@ -479,12 +479,10 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
                                               : free_b > tier->free_floor() ? free_b - tier->free_floor() : 0;
         // above the tier's floor, with one block (the loan or the free memory beside it) as large as the staging
         const uint64_t staging = banks_ * (uint64_t) stage_of(most) * slot;
-        const uint64_t sav = savings();
-        // For eligible ext_-loan tiers, preserve the multi-chunk pass count that freeing ext_ would admit, and skip
-        // both lend_ext and shrink while even freeing all of ext_ cannot satisfy the current (own, extra, rows_).
+        const uint64_t sav = savings(), own_used = ext_loan_own(own, sav), tc_b = gdp_tc_reserve_bytes(rows_);
+        const uint64_t fork_b = ExpertBufs::hidden_bytes(g, rows_) + (uint64_t) rows_ * g.n_used * g.n_latent * 4;
         bool skip_shrink = false;
-        uint64_t full_short_b = 0;
-        uint64_t loan_extra = extra;
+        uint64_t full_short_b = 0, loan_extra = extra;
         const bool can_lend = tier_can_lend_for_prompt(tier->frozen());
         const bool ext_eligible = can_lend && boundary_ < 0 && !ext_lent && !shrunk && !tier->partial_lend() && tier->can_lend_ext();
         if (ext_eligible) {
@@ -492,32 +490,30 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             const uint64_t avail_full = full_free > tier->free_floor() ? full_free - tier->free_floor() : 0;
             const int most_full = tier->most_off_without_ext(NL);
             const uint64_t staging_full = banks_ * (uint64_t) stage_of(most_full) * slot;
-            if (avail_full < own + extra + staging_full) {
+            if (avail_full < own_used + extra + staging_full) {
                 skip_shrink = true;
-                full_short_b = own + extra + staging_full - avail_full;
+                full_short_b = own_used + extra + staging_full - avail_full;
             } else {
-                const uint64_t stream_b = (uint64_t) rows_ * pass_row_bytes(g);
-                const uint64_t tail_b = (uint64_t) tail_rows * pass_row_bytes(g);
-                int target_pass = 1;
-                if (most_full > 0 && !routed_ && rows > rows_) {
-                    const uint64_t held_full = tier->free_floor() + (own > sav ? own - sav : 0) + staging_full + tail_b;
-                    target_pass = room_chunks(full_free, held_full, stream_b, whole(), kMaxPass);
-                }
-                const uint64_t pass_need = (uint64_t) (target_pass - 1) * stream_b + tail_b;
-                loan_extra = std::max(extra, pass_need > sav ? pass_need - sav : 0);
+                const uint64_t stream_b = (uint64_t) rows_ * pass_row_bytes(g), tail_b = (uint64_t) tail_rows * pass_row_bytes(g);
+                const uint64_t held_full = tier->free_floor() + own_used + staging_full + tail_b;
+                const uint64_t tc_hold = (tc_b > 0 && full_free >= held_full + tc_b) ? tc_b : 0;
+                const int target_pass = (most_full > 0 && !routed_ && rows > rows_)
+                    ? room_chunks_with_optional(full_free, held_full + tc_hold, fork_b, stream_b, whole(), kMaxPass) : 1;
+                const uint64_t base_extra = std::max(extra, (uint64_t) (target_pass - 1) * stream_b + tail_b);
+                const uint64_t loan_tc = (tc_b > 0 && avail_full >= own_used + base_extra + tc_b + staging_full) ? tc_b : 0;
+                loan_extra = base_extra + loan_tc;
             }
         }
-        const uint64_t need = prompt_need(own, sav, loan_extra, staging, most > 0 ? staging + kStageRoom : 0, avail,
-                                          lent_b, tier->free_floor(), direct_staging);
+        const bool shared_ext_own = !direct_staging && (ext_eligible || ext_lent || (shrunk && !tier->partial_lend() && boundary_ < 0 && lent_b == 0));
+        const uint64_t need = prompt_need(shared_ext_own ? own_used : own, sav, loan_extra, staging, most > 0 ? staging + kStageRoom : 0,
+                                          avail, lent_b, tier->free_floor(), direct_staging);
         if (avail >= need) break;
         if (boundary_ < 0 && m_.reclaim_idle_kv(nullptr, 0, idle_kv_prompt_need_vram(need, lent_b), tier->free_floor(), false)) {
             round = -1;
             continue;
         }
-        // without partial_lend (homes on the card, or non-VMM copies), borrow only the needed tail of ext_ as
-        // temporary scratch first; fall back to shrinking all ext_ slots if even the full ext_ tail is not enough.
         if (ext_eligible && !skip_shrink) {
-            if (tier->lend_ext(own + loan_extra, NL, slot, routed_ ? kRoutedStage : 0)) {
+            if (tier->lend_ext(own_used + loan_extra, NL, slot, routed_ ? kRoutedStage : 0)) {
                 ext_lent = true;
                 ext_guard.active = true;
                 extra = loan_extra;
@@ -613,9 +609,11 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         }
         // The buffers take their products' shared layout, savings() less than own (the full budget the start's placement keeps):
         // the other chunks' streams fit beside what the buffers take.
-        const uint64_t held = tier->free_floor() + own - savings() + banks_ * (uint64_t) most * slot + (uint64_t) tail_rows * pass_row_bytes(g);
+        const uint64_t held = tier->free_floor() + ext_loan_own(own, savings()) + banks_ * (uint64_t) most * slot + (uint64_t) tail_rows * pass_row_bytes(g);
         free_b += tier->lent_bytes();
-        pass = room_chunks(free_b, held, (uint64_t) rows_ * pass_row_bytes(g), whole(), kMaxPass);
+        const uint64_t tc_b = gdp_tc_reserve_bytes(rows_), tc_hold = (tc_b > 0 && free_b >= held + tc_b) ? tc_b : 0;
+        const uint64_t fork_b = ExpertBufs::hidden_bytes(g, rows_) + (uint64_t) rows_ * g.n_used * g.n_latent * 4;
+        pass = room_chunks_with_optional(free_b, held + tc_hold, fork_b, (uint64_t) rows_ * pass_row_bytes(g), whole(), kMaxPass);
     }
     if (!m_.experts()->prompt_begin(st, err, /*drain_restore=*/false) || cudaStreamSynchronize(st) != cudaSuccess) return false;
     bufs_.base = tier->lent_data();
@@ -703,7 +701,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     }
     uint64_t untouched = 0;
     if (!alloc_scan_fork(protect, protect ? loan : bufs_.left, kMargin, untouched, err)) return false;
-    if (!alloc_gdp_tc_buf(protect, untouched, kMargin, untouched, err)) return false;
+    if (!alloc_gdp_tc_buf(protect, protect || tier->ext_lent_bytes() > 0, untouched, kMargin, untouched, err)) return false;
     int reused = 0, ready = 0, files = 0;
     ram_.assign((size_t) NL, {});
     std::vector<const void*> up((size_t) NL * NE), dn((size_t) NL * NE);

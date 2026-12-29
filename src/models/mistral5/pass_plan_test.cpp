@@ -308,6 +308,14 @@ int main() {
         expect_mib(prompt_room_shortfall(1500, 3500, 32, 3800, 512, frozen_homes.ext_bytes, frozen_homes.arena_bytes), 1200,
                    "frozen tier reports shortfall without assuming ext/arena loans");
     }
+    using basalt::models::mistral5::ext_loan_own;
+    using basalt::models::mistral5::room_chunks_with_optional;
+    expect_mib(ext_loan_own(5103, 2037), 3066, "ext_loan_own subtracts layout savings");
+    expect_mib(ext_loan_own(1000, 2037), 0, "ext_loan_own clamps savings > own to zero");
+    expect_bool(room_chunks_with_optional(6000, 1000, 1058, 528, 8, 64) == 8, true, "ample headroom keeps all chunks with optional");
+    expect_bool(room_chunks_with_optional(3700, 1000, 1058, 528, 8, 64) == 4, true, "reserving optional keeps 2 passes (5->4 chunks over 8)");
+    expect_bool(room_chunks_with_optional(3200, 1000, 1058, 528, 4, 64) == 4, true, "refuses optional when it would add a pass (4->3 over 4)");
+    expect_bool(room_chunks_with_optional(1500, 1000, 1058, 528, 4, 64) == 1, true, "optional larger than free-held returns base");
     if (failures == 0) std::printf("mistral5_pass_plan_test: all passed\n");
     return failures == 0 ? 0 : 1;
 }

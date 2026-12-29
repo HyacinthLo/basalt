@@ -262,6 +262,8 @@ public:
     bool retain_staged(int layer, int e, const uint8_t* staged, const std::vector<int32_t>& offsets, cudaStream_t stream);
     /// The expert at a position in this layer's startup profile, for read-ahead only.
     int ranked(int layer, int r) const;
+    /// True when a startup expert ranking profile was loaded into this tier.
+    bool has_profile() const { return !rank_.empty(); }
     /// RAM bytes, else the mapped file, or null for a card-only expert without a file mapping.
     const uint8_t* host_blob(int layer, int e) const;
     /// The RAM bytes of (layer, e) only when the tier has confirmed CUDA pinning for that layer, else null.

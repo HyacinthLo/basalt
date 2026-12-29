@@ -115,6 +115,24 @@ public:
         rows_[(size_t) l] = 0.5 * rows_[(size_t) l] + rows;
     }
 
+    /// Cold-start prior from a loaded expert frequency ranking (`ranked[0]` hottest) so the first short prompt accounts
+    /// for hot experts already resident on the card; `saw()` observations decay this prior by half on the first read.
+    void seed_ranks(int l, const int* ranked, int n, double alpha = 0.65, double r0 = 16.0) {
+        if (!ranked || n != experts_ || n <= 0) return;
+        float* c = chosen_.data() + (size_t) l * experts_;
+        std::vector<double> w((size_t) n);
+        double sum = 0.0;
+        for (int r = 0; r < n; ++r) sum += (w[(size_t) r] = std::pow((double) r + r0, -alpha));
+        if (sum <= 0.0) return;
+        constexpr double kSeedRows = 4.0 * kEvenRows;
+        const double total = kSeedRows * even_ * (double) experts_;
+        for (int r = 0; r < n; ++r) {
+            const int e = ranked[r];
+            if (e >= 0 && e < n) c[e] = (float) (w[(size_t) r] * (total / sum));
+        }
+        rows_[(size_t) l] = kSeedRows;
+    }
+
     /// The split of layer `l` a read of `rows` rows is expected to get; `off[e]`: expert e is off the card.
     RoutedSplit expect(int l, const uint8_t* off, int rows, int room, int job_rows, double copy_ms, double job_ms) {
         const float* c = chosen_.data() + (size_t) l * experts_;
@@ -161,6 +179,15 @@ inline bool routed_pays(double split, double card, double copies) { return split
 inline double routed_cold_job_ms(double pool_ms, int64_t pool_bytes, uint64_t blob_bytes, double probed_job_ms) {
     if (pool_bytes > 0 && pool_ms > 0.0 && blob_bytes > 0) return (double) blob_bytes * pool_ms / (double) pool_bytes;
     return probed_job_ms > 0.0 ? probed_job_ms : 0.0;
+}
+
+/// Conservative cold upper bound on GPU non-expert ms per row per MoE layer before any pass or routed read has been timed.
+/// Scales non-expert weight volume (`dense_bytes` across `n_moe` MoE layers) against 20% of Blackwell FP8 peak throughput.
+inline double routed_cold_card_ms(uint64_t dense_bytes, int n_moe, int sm_count, int clock_khz) {
+    if (dense_bytes == 0 || n_moe <= 0 || sm_count <= 0 || clock_khz <= 0) return -1.0;
+    const double flops_per_row_layer = 2.0 * (double) dense_bytes / (double) n_moe;
+    const double eff_flops_per_ms = 0.20 * (double) sm_count * (double) clock_khz * 2048.0;
+    return std::max(0.002, flops_per_row_layer / eff_flops_per_ms);
 }
 
 }  // namespace basalt::models::mistral5

@@ -33,6 +33,15 @@ inline int gdp_tc_choose_chunks(int rows, int n, int heads, bool external_loan) 
     return chunks >= kGdpTcMinChunks ? chunks : 0;
 }
 
+/// Largest multiple-of-8 chunk count in [kGdpTcMinChunks, max_chunks] whose strip scratch fits in `budget` bytes, or 0.
+inline int gdp_tc_fit_chunks(int max_chunks, int heads, uint64_t budget) {
+    if (max_chunks < kGdpTcMinChunks || heads <= 0 || budget == 0) return 0;
+    const uint64_t per_chunk = (uint64_t) heads * kGdpTcRecordBytes;
+    const uint64_t raw = std::min<uint64_t>((uint64_t) max_chunks, budget / per_chunk);
+    const int c = (int) (raw & ~uint64_t(7u));
+    return c >= kGdpTcMinChunks ? c : 0;
+}
+
 /// Rows to run in the next strip starting at `r0` so neither this strip nor a trailing strip falls below 64 rows
 /// when `strip_rows >= 128`.
 inline int gdp_tc_next_strip_rows(int rows, int r0, int strip_rows) {

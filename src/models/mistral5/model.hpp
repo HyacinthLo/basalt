@@ -159,6 +159,7 @@ public:
     /// The experts a prompt stages a layer (0: every expert is on the card) and the bytes of each slot.
     int stage_experts() const { return stage_experts_; }
     uint64_t stage_slot() const { return stage_slot_; }
+    uint64_t dense_bytes() const { return dense_arena_bytes_; }
     bool experts_off() const;
     /// Whether short reads beside a peer stay on the decode windows up to kPromptChunkFromPeer rows (pass_plan.hpp). Decided once,
     /// from the placement the start ends with: experts that move later do not change which path a read takes.

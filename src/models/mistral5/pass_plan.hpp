@@ -36,6 +36,20 @@ inline int room_chunks(uint64_t free, uint64_t held, uint64_t stream, int chunks
                                      (uint64_t) std::max(1, chunks)});
 }
 
+/// Shared work bytes needed on an ext-loan prompt path (no displaced copies exist to protect, so layout savings apply directly).
+inline uint64_t ext_loan_own(uint64_t own, uint64_t savings) { return own > savings ? own - savings : 0; }
+
+/// Like room_chunks(), reserving `optional_bytes` above `held` whenever doing so keeps the same pass count over `chunks`.
+inline int room_chunks_with_optional(uint64_t free, uint64_t held, uint64_t optional_bytes, uint64_t stream, int chunks, int most) {
+    const int base = room_chunks(free, held, stream, chunks, most);
+    if (optional_bytes == 0 || free < held + optional_bytes) return base;
+    const int with_opt = room_chunks(free, held + optional_bytes, stream, chunks, most);
+    const int n = std::max(1, chunks);
+    const int passes_base = (n + base - 1) / base;
+    const int passes_opt = (n + with_opt - 1) / with_opt;
+    return passes_opt == passes_base ? with_opt : base;
+}
+
 /// The chunks of a pass over `rows` rows, `chunk` rows each: at most `cap` of the full width and, when the path has a stream for it
 /// (`tail_rows` > 0), one more, short chunk of at most `tail_rows` rows after them. A last chunk of at most `window_rows` rows is left
 /// to the window kernels. The pass then takes min(rows, chunks * chunk) rows; the rest is the next pass's.
