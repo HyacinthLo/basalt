@@ -83,13 +83,14 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     capture_ms_ = 0.0;
     stale_ = true;   // until the window is in
     cells_valid_ = std::min(cells_valid_, r.pos);
-    if (!settle(r.pos, err)) return {model::Status::Error, "mistral5: " + err};
+    const bool allow_fold = !m_.tp2();
+    if (!settle(r.pos, err, allow_fold)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     bool tp2_synced = false;
     for (int t0 = 0; t0 < r.n_tokens; t0 += w_.R) {
         const int n = std::min(w_.R, r.n_tokens - t0);
         const bool last = t0 + n == r.n_tokens;
-        if (t0 > 0 && !settle(r.pos + t0, err)) return {model::Status::Error, "mistral5: " + err};
+        if (t0 > 0 && !settle(r.pos + t0, err, allow_fold)) return {model::Status::Error, "mistral5: " + err};
         const bool want = r.row_tokens || (last && (r.next_token || r.logits));
         const int head = !want ? 0 : r.row_tokens ? n : 1;
         const bool no_modifiers =

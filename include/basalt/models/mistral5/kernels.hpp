@@ -210,6 +210,12 @@ void gdp_prep(float* conv, float* ab, int64_t ld_ab, const float* a_log, const f
 void gdp_conv_prep(const float* proj, int64_t ld, const float* w, const float* state, int rows, const GdpShape& s,
                    float* out, float* in_copy, float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias,
                    void* stream);
+/// Solo decode conv+prep with folded previous-window history commit: reads device `*prev_kept` (>= 0), advances
+/// `state` in place from `rec_in` when `*prev_kept > 0`, prepares `rows` rows from `proj`/`ab` into `out`/`ab`,
+/// updates `state` in place when `rows == 1` or saves raw inputs into `rec_in` when `rows > 1`.
+void gdp_conv_prep_fold(const float* proj, int64_t ld, const float* w, float* state, float* rec_in, int rows,
+                        const int32_t* prev_kept, const GdpShape& s, float* out, float* ab, int64_t ld_ab,
+                        const float* a_log, const float* dt_bias, void* stream);
 /// Prepare a prompt in place in the first conv_cols() values of each projection, leaving its gate intact.
 /// Advance the convolution state and use history_floats(rows) scratch floats. At least conv - 1 rows.
 void gdp_conv_prompt(float* proj, int64_t ld, const float* w, float* state, int rows, const GdpShape& s,
@@ -220,8 +226,17 @@ void gdp_conv_prompt(float* proj, int64_t ld, const float* w, float* state, int 
 /// ab as gdp_prep leaves them.
 void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out, int rows,
               const GdpShape& s, float* out, void* stream);
-/// Replay the kept prefix of a window in place across the layers, each with kRows of conv and ab records.
-void gdp_commit(const float* conv, const float* ab, float* state, int layers, int kept, const GdpShape& s, void* stream);
+/// Solo decode scan with folded previous-window state commit: reads device `*prev_kept`, replays that prefix from
+/// `(rec_conv, rec_ab)` into `state` in place, then scans `rows` rows from `(conv, ab)` writing `out` (and updating
+/// `state` in place when `rows == 1`; leaving `state` at the pre-window committed state when `rows > 1`).
+void gdp_scan_fold(const float* conv, const float* ab, int64_t ld_ab, const float* rec_conv, const float* rec_ab,
+                   float* state, int rows, const int32_t* prev_kept, const GdpShape& s, float* out, void* stream);
+/// Copy the prepared (k, v) columns of `src_conv` (skipping q) and `src_ab` into `(dst_conv, dst_ab)` for `rows` rows.
+void gdp_save_rec(const float* src_conv, const float* src_ab, float* dst_conv, float* dst_ab, int rows,
+                  const GdpShape& s, void* stream);
+/// Replay the kept prefix of a window in place across the layers, each with `rec_stride` rows of conv and ab records.
+void gdp_commit(const float* conv, const float* ab, float* state, int layers, int kept, const GdpShape& s, void* stream,
+                int64_t rec_stride = kRows);
 /// A prompt slice's records for gdp_scan_prompt: per row and head the decay, the betas, the inner products k_i . k_j (i < j,
 /// pair order (0,1), (0,2) .. (n-2,n-1)) and k_j . q of the prepared rows in `conv` (`ld` apart), in 16 floats at
 /// ab + r * ld_ab + heads * (1 + n) + h * rec_n (ld_ab at least heads * (1 + n + rec_n), a multiple of 4).

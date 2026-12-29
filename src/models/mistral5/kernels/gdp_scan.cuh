@@ -7,12 +7,14 @@ struct ScanRow {
     float k[N][4], q[4], v[N], beta[N], decay;
 };
 
-template <int N>
+template <int N, bool NeedOut = true>
 __device__ __forceinline__ void scan_load(ScanRow<N>& x, const float* __restrict__ cr, const float* __restrict__ abr, int heads,
                                           int h, int v, int lane) {
     const int qc = heads * kGdpK, kc = heads * N * kGdpK;
+    if constexpr (NeedOut) {
 #pragma unroll
-    for (int i = 0; i < 4; ++i) x.q[i] = cr[(size_t) h * kGdpK + lane + 32 * i];
+        for (int i = 0; i < 4; ++i) x.q[i] = cr[(size_t) h * kGdpK + lane + 32 * i];
+    }
 #pragma unroll
     for (int j = 0; j < N; ++j) {
 #pragma unroll
@@ -23,28 +25,19 @@ __device__ __forceinline__ void scan_load(ScanRow<N>& x, const float* __restrict
     x.decay = abr[h];
 }
 
-// A warp per (head, value row): the row of the state in registers (4 values a lane), the rows of the call in order, the
-// next row's inputs loaded while this one runs.
-constexpr int kScanWarps = 8;
-template <int N, int Warps = kScanWarps>
-__device__ __forceinline__ void scan_rows(const float* __restrict__ conv, const float* __restrict__ ab, int64_t ld_ab,
-                                          const float* state, float* state_out, int rows, int heads,
-                                          float* __restrict__ out) {
-    const int lane = threadIdx.x & 31;
-    const int gw = blockIdx.x * Warps + (threadIdx.x >> 5);   // head * kGdpV + v
-    if (gw >= heads * kGdpV) return;
-    const int h = gw / kGdpV, v = gw % kGdpV;
+// Advance a warp's state registers s[4] over `rows` rows; when NeedOut is false, skip q loads and output dot products.
+template <int N, bool NeedOut = true>
+__device__ __forceinline__ void scan_step_rows(float (&s)[4], const float* __restrict__ conv, const float* __restrict__ ab,
+                                               int64_t ld_ab, int rows, int heads, int h, int v, int lane,
+                                               float* __restrict__ out) {
+    if (rows <= 0) return;
     const int cols = heads * kGdpK + heads * N * kGdpK + heads * N * kGdpV;
-    const float* srow = state + ((size_t) h * kGdpV + v) * kGdpK;
-    float* orow = state_out + ((size_t) h * kGdpV + v) * kGdpK;
-    float s[4];
-#pragma unroll
-    for (int i = 0; i < 4; ++i) s[i] = srow[lane + 32 * i];
     const float qscale = 1.0f / sqrtf((float) kGdpK);
     ScanRow<N> cur, nxt;
-    scan_load<N>(cur, conv, ab, heads, h, v, lane);
+    scan_load<N, NeedOut>(cur, conv, ab, heads, h, v, lane);
     for (int r = 0; r < rows; ++r) {
-        if (r + 1 < rows) scan_load<N>(nxt, conv + (size_t) (r + 1) * cols, ab + (size_t) (r + 1) * ld_ab, heads, h, v, lane);
+        if (r + 1 < rows)
+            scan_load<N, NeedOut>(nxt, conv + (size_t) (r + 1) * cols, ab + (size_t) (r + 1) * ld_ab, heads, h, v, lane);
 #pragma unroll
         for (int i = 0; i < 4; ++i) s[i] *= cur.decay;
 #pragma unroll
@@ -57,13 +50,34 @@ __device__ __forceinline__ void scan_rows(const float* __restrict__ conv, const 
 #pragma unroll
             for (int i = 0; i < 4; ++i) s[i] += d * cur.k[j][i];
         }
-        float o = 0.f;
+        if constexpr (NeedOut) {
+            float o = 0.f;
 #pragma unroll
-        for (int i = 0; i < 4; ++i) o += s[i] * cur.q[i];
-        o = warp_sum(o);
-        if (lane == 0 && out) out[((size_t) r * heads + h) * kGdpV + v] = o * qscale;
+            for (int i = 0; i < 4; ++i) o += s[i] * cur.q[i];
+            o = warp_sum(o);
+            if (lane == 0 && out) out[((size_t) r * heads + h) * kGdpV + v] = o * qscale;
+        }
         cur = nxt;
     }
+}
+
+// A warp per (head, value row): the row of the state in registers (4 values a lane), the rows of the call in order, the
+// next row's inputs loaded while this one runs.
+constexpr int kScanWarps = 8;
+template <int N, int Warps = kScanWarps, bool NeedOut = true>
+__device__ __forceinline__ void scan_rows(const float* __restrict__ conv, const float* __restrict__ ab, int64_t ld_ab,
+                                          const float* state, float* state_out, int rows, int heads,
+                                          float* __restrict__ out) {
+    const int lane = threadIdx.x & 31;
+    const int gw = blockIdx.x * Warps + (threadIdx.x >> 5);   // head * kGdpV + v
+    if (gw >= heads * kGdpV) return;
+    const int h = gw / kGdpV, v = gw % kGdpV;
+    const float* srow = state + ((size_t) h * kGdpV + v) * kGdpK;
+    float* orow = state_out + ((size_t) h * kGdpV + v) * kGdpK;
+    float s[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) s[i] = srow[lane + 32 * i];
+    scan_step_rows<N, NeedOut>(s, conv, ab, ld_ab, rows, heads, h, v, lane, out);
 #pragma unroll
     for (int i = 0; i < 4; ++i) orow[lane + 32 * i] = s[i];
 }
@@ -74,18 +88,18 @@ gdp_scan_kernel(const float* __restrict__ conv, const float* __restrict__ ab, in
                 float* state_out, int rows, int heads, float* __restrict__ out) {
     bk::pdl_wait();
     bk::pdl_launch_dependents();
-    scan_rows<N, Warps>(conv, ab, ld_ab, state, state_out, rows, heads, out);
+    scan_rows<N, Warps, true>(conv, ab, ld_ab, state, state_out, rows, heads, out);
 }
 
 // The kept prefix is the same for every layer. Replay the layers together without writing the window's outputs.
 template <int N>
 __global__ void __launch_bounds__(kScanWarps * 32) gdp_commit_kernel(const float* conv, const float* ab, float* state,
-                                                                    int kept, int heads) {
+                                                                    int kept, int heads, int64_t rec_stride) {
     bk::pdl_wait();
-    const size_t first = (size_t) blockIdx.y * kRows;
+    const size_t first = (size_t) blockIdx.y * (size_t) rec_stride;
     const int cols = heads * ((N + 1) * kGdpK + N * kGdpV), ld = heads * (1 + N);
     float* layer = state + (size_t) blockIdx.y * heads * kGdpV * kGdpK;
-    scan_rows<N>(conv + first * cols, ab + first * ld, ld, layer, layer, kept, heads, nullptr);
+    scan_rows<N, kScanWarps, false>(conv + first * cols, ab + first * ld, ld, layer, layer, kept, heads, nullptr);
 }
 
 // A batch window's segments (blockIdx.y), each its rows on its own session's records and state as its own window's.

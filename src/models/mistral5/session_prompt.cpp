@@ -170,8 +170,9 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
         (void) prompt_end(rest);
         return false;
     }
-    win_pos_ = pos0 + rows;
-    win_rows_ = 0;
+    GdpFoldState fs;
+    note_settled_pos(fs, pos0 + rows);
+    load_fold_state(fs);
     return check(err);
 }
 

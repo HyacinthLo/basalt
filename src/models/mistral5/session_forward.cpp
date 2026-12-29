@@ -25,7 +25,7 @@ namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
 
 // A call's tokens and positions (pos0..) to the card.
-void Session::stage(Work& w, const int32_t* tokens, int rows, int64_t pos0) {
+void Session::stage(Work& w, const int32_t* tokens, int rows, int64_t pos0, bool stage_fold) {
     const int slot = (int) (stage_n_++ % kStage);
     core::window_sync::host_sync(stage_ev_[slot]);
     int32_t* io = io_h_ + (size_t) slot * 3 * w.R;
@@ -36,6 +36,10 @@ void Session::stage(Work& w, const int32_t* tokens, int rows, int64_t pos0) {
     adapted_ = adapter_ >= 0;
     if (adapted_) std::fill_n(io + 2 * w.R, rows, adapter_);
     cudaMemcpyAsync(w.io, io, (size_t) (adapted_ ? 3 : 2) * w.R * 4, cudaMemcpyHostToDevice, stream_);
+    if (stage_fold && fold_kept_d_) {
+        fold_kept_h_[slot] = fold_pending_;
+        cudaMemcpyAsync(fold_kept_d_, fold_kept_h_ + slot, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+    }
     cudaEventRecord(stage_ev_[slot], stream_);
 }
 
@@ -54,7 +58,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
     batch_logits_ = nullptr;
     TierExperts* ex = m_.experts();
     if (!ex->begin_window(stream_, err) || !ex->launch_peers(rows, err)) return false;
-    stage(w_, tokens, rows, pos0);
+    stage(w_, tokens, rows, pos0, /*stage_fold=*/true);
     const int64_t keys = keys_of(pos0 + rows - 1);
     bool ok = true;
     try {
@@ -105,6 +109,10 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
     // A failed launch can leave a group's event pointing at the preceding window.
     // Do not release promotions or publish a choice log against that stale event.
     if (!ok || !check(err) || ex->failed(err)) {
+        fold_pending_ = 0;
+        fold_stride_ = 0;
+        win_rows_ = 0;
+        win_folded_ = false;
         ex->abort_window(err, stream_);
         (void) cudaStreamSynchronize(side_);
         (void) cudaStreamSynchronize(stream_);
@@ -113,10 +121,9 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
     ex->issue_copies();
     ex->end_window(rows, stream_);
     head_exact_ = head == 0 || !vhead;
-    win_pos_ = pos0;
-    win_rows_ = rows;
-    win_inplace_ = rows == 1;
-    win_conv_inplace_ = false;
+    GdpFoldState fs = fold_state();
+    note_solo_window(fs, pos0, rows, w_.R);
+    load_fold_state(fs);
     win_row0_ = 0;
     win_tok_.assign(tokens ? tokens : nullptr, tokens ? tokens + rows : nullptr);
     if (!tokens) win_tok_.assign((size_t) rows, g_.img_token);
@@ -171,17 +178,16 @@ void Session::bf16(const Work& work, const uint16_t* w, int64_t n_out, int64_t K
     bk::bf16_gemv_fp32_mmvf_multi(x, K, w, y, ld_y, K, n_out, rows, stream_);
 }
 
-// The DeltaProduct of the rows' mixer inputs (w.xa) into w.upd. A window leaves the kept state as it is and records its
-// rows; a prompt slice's rows are kept as they go. A batch window's products run over every row, the recurrence over each
-// segment's rows on its session's state and records.
+// The DeltaProduct of the rows' mixer inputs (w.xa) into w.upd. A solo window folds the previous window's kept rows into
+// its conv+scan, updates gs_/gconv_ to the window start (or post-row for rows == 1), and persists its (k, v, ab) records
+// for the next window; a batch window runs each segment on its own session's buffers; a prompt slice keeps rows as they go.
 void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq) {
     const GdpShape& s = g_.gdp;
     const int E = g_.n_embd;
     const int64_t cc = s.conv_cols(), abw = (int64_t) s.heads * (1 + s.n), P = b.gdp.in.rows;
     const size_t sf = (size_t) s.heads * kGdpV * kGdpK;
     const bool batch = !segs_.empty();
-    const int stride = rows > kRows ? kSoloRows : kRows;
-    float* ab = window && !batch ? rec_ab_ + (size_t) b.state * stride * abw : w.ab;
+    float* ab = w.ab;
     const int64_t lab = window ? abw : abw + (int64_t) s.heads * s.rec_n();   // a prompt slice's rows keep their inner products after the decays
     if (w.prompt_rows(rows)) {
         prompt_->gdp_input(b.gdp, reinterpret_cast<const uint16_t*>(w.xa), rows, w.proj, ab, lab, stream_);
@@ -202,11 +208,12 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
                                stream_, m_.batch().seg_of);
             gdp_scan_segs(abw, s, w.go, m_.batch().gseg, nseg, off, stream_);
         } else {
-            float* in = rec_in_ + (size_t) b.state * stride * cc;
-            float* conv = rec_conv_ + (size_t) b.state * stride * cc;
-            // the records keep the inputs and the prepared rows
-            gdp_conv_prep(w.proj, P, b.gdp.conv, cst, rows, s, conv, in, ab, abw, b.gdp.a_log, b.gdp.dt_bias, stream_);
-            gdp_scan(conv, ab, abw, st, rows == 1 ? st : gs_win_ + (size_t) b.state * sf, rows, s, w.go, stream_);   // one row: in place
+            float* in = rec_in_ + (size_t) b.state * w.R * cc;
+            float* rconv = rec_conv_ + (size_t) b.state * w.R * cc;
+            float* rab = rec_ab_ + (size_t) b.state * w.R * abw;
+            gdp_conv_prep_fold(w.proj, P, b.gdp.conv, cst, in, rows, fold_kept_d_, s, w.conv, w.ab, abw, b.gdp.a_log,
+                               b.gdp.dt_bias, stream_);
+            gdp_scan_fold(w.conv, w.ab, abw, rconv, rab, st, rows, fold_kept_d_, s, w.go, stream_);
         }
     } else {
         gdp_conv_prompt(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, ab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
@@ -230,6 +237,11 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
     mx8(w, b.gdp.out, nullptr, rows, w.upd);
     adapt(w, {{At::Out, w.upd}}, E, w.go, rows, w.ad_z);
     adapt(w, {{At::OutAfter, w.upd}}, E, w.upd, rows, w.ad_z);
+    if (window && !batch && rows > 1) {
+        float* rconv = rec_conv_ + (size_t) b.state * w.R * cc;
+        float* rab = rec_ab_ + (size_t) b.state * w.R * abw;
+        gdp_save_rec(w.conv, w.ab, rconv, rab, rows, s, stream_);
+    }
 }
 
 const SdsaCache& Session::seg_cache(const Seg& sg, int state) const {

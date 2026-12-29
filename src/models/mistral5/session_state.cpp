@@ -260,6 +260,11 @@ void Session::kv_trim(int64_t positions) {
     }
     positions = std::max<int64_t>(positions, 0);
     cells_valid_ = std::min(cells_valid_, positions);
+    if (positions == 0) {
+        fold_pending_ = 0;
+        fold_stride_ = 0;
+        win_folded_ = false;
+    }
     if (m_.vram_loan()) {
         if (positions == 0) stale_ = false;
         return;   // keep the backing promised to this slot for the duration of the loan
@@ -476,8 +481,9 @@ model::Result Session::running_restored(int64_t pos, const uint8_t* head) {
         return {model::Status::Error, "mistral5: the checkpoint is not a tensor pair's running state"};
     cells_valid_ = pos;
     hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
-    win_pos_ = pos;
-    win_rows_ = 0;
+    GdpFoldState fs;
+    note_settled_pos(fs, pos);
+    load_fold_state(fs);
     mtp_next_ = m_.mtp() && pos > 0 ? pos - 1 : 0;
     head_rows_ = 0;
     head_full_ = true;

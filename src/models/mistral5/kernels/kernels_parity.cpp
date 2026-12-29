@@ -177,6 +177,7 @@ void test_gdp(float decay_lb = -1e30f) {
         for (void* p : {(void*) f_conv, (void*) f_ab, (void*) f_in, (void*) p_conv, (void*) p_ab}) cudaFree(p);
     }
     expect(test_conv_prompt(), "prompt convolution, gate, history and strided scan");
+    expect(test_gdp_fold_bits(), "folded solo conv+scan+save and strided commit are bitwise");
     {   // a batch window's segments in one launch each (gdp_conv_prep_segs, gdp_scan_segs): each segment the bits of its own
         // window's calls on its own buffers
         const int row0[2] = {0, 16}, rows[2] = {16, R - 16};

@@ -20,6 +20,7 @@
 #include "basalt/adapter/apply.hpp"
 #include "basalt/platform/clock.hpp"
 #include "models/mistral5/draft_batch_collect.hpp"
+#include "models/mistral5/gdp_fold_plan.hpp"
 #include "models/mistral5/model.hpp"
 #include "models/mistral5/places.hpp"
 
@@ -347,7 +348,20 @@ private:
     bool evict_graphs(int64_t keep_keys = -1);
     // session.cpp
     void* alloc(size_t bytes, bool& ok);
-    bool settle(int64_t pos, std::string& err);
+    bool settle(int64_t pos, std::string& err, bool allow_fold = false);
+    GdpFoldState fold_state() const {
+        return {win_pos_, win_rows_, win_rec_stride_, win_inplace_, win_conv_inplace_, win_folded_, fold_pending_, fold_stride_};
+    }
+    void load_fold_state(const GdpFoldState& st) {
+        win_pos_ = st.win_pos;
+        win_rows_ = st.win_rows;
+        win_rec_stride_ = st.win_rec_stride;
+        win_inplace_ = st.win_inplace;
+        win_conv_inplace_ = st.win_conv_inplace;
+        win_folded_ = st.win_folded;
+        fold_pending_ = st.fold_pending;
+        fold_stride_ = st.fold_stride;
+    }
     void running_view(core::RunningState& st) const;
     /// The cells of `positions` positions backed (and the state with the first): false with `err`, `refused` when the
     /// pool or the card is short (nothing changed).
@@ -355,7 +369,7 @@ private:
     model::Result ensured(int64_t positions);
     int64_t keys_of(int64_t last) const;
     // session_forward.cpp
-    void stage(Work& w, const int32_t* tokens, int rows, int64_t pos0);
+    void stage(Work& w, const int32_t* tokens, int rows, int64_t pos0, bool stage_fold = false);
     /// `vhead`: the head in its two stages, exact only on the rows a greedy pick or a list of at most kSamplerNarrowMax reads
     /// (1), or those and every row within kVheadDepth of the best (2: min_p with no top_k).
     bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err, int vhead = 0);
@@ -541,13 +555,18 @@ private:
     float* h_last_ = nullptr;                // [E] the previous state, immediately before tap_
     int64_t win_pos_ = 0;                    // the last window's first position and rows (0 rows: settled)
     int win_rows_ = 0;
+    int win_rec_stride_ = 0;                 // rows between layers in rec_in_/rec_conv_/rec_ab_ for the last window
     bool win_inplace_ = false;   // the window's one row updated the kept states in place: settle has nothing to copy
-    bool win_conv_inplace_ = false;   // a batch window's one row also advanced the convolution histories: settle has nothing to commit
+    bool win_conv_inplace_ = false;   // the window's one row also advanced the convolution histories: settle has nothing to commit
+    bool win_folded_ = false;    // solo multi-row window ran folded (did not write gs_win_; commit deferred to next window)
+    int fold_pending_ = 0;       // kept rows from the settled solo window waiting to be folded into the next window's scan+conv
+    int fold_stride_ = 0;
     int win_row0_ = 0;                       // its first row in the window it shared with other sessions
     std::vector<int32_t> win_tok_;           // its tokens
     int64_t mtp_next_ = 0;                   // the MTP caches hold earlier positions, h_last_ holds this row
     Drafts ds_;
     int32_t *pick_ = nullptr, *pick_h_ = nullptr, *io_h_ = nullptr;
+    int32_t *fold_kept_d_ = nullptr, *fold_kept_h_ = nullptr;
     cudaEvent_t stage_ev_[kStage] = {};
     uint64_t stage_n_ = 0;
     std::vector<int32_t> hist_;

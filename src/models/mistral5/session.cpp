@@ -145,20 +145,23 @@ std::vector<uint64_t> cell_sizes(const Geometry& g, KvFmt kv, bool mtp) {
 struct Own {
     float *gs = nullptr, *gs_win = nullptr, *gconv = nullptr, *rec_in = nullptr, *rec_conv = nullptr, *rec_ab = nullptr;
     float *logits = nullptr, *h_last = nullptr;
-    int32_t* pick = nullptr;
+    int32_t *pick = nullptr, *fold_kept = nullptr;
 };
 
 template <class A>
-void lay_own(Own& o, const Geometry& g, int rows, A&& a) {
+void lay_own(Own& o, const Geometry& g, int rows, A&& a, bool need_gs_win) {
     const int64_t E = g.n_embd, cc = g.gdp.conv_cols(), ab = (int64_t) g.gdp.heads * (1 + g.gdp.n);
     const int ng = g.gdp_layers();
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     const int64_t sf = (int64_t) g.gdp.heads * kGdpV * kGdpK;
-    o.gs = f(ng * sf), o.gs_win = f(ng * sf), o.gconv = f((int64_t) ng * (g.gdp.conv - 1) * cc);
+    o.gs = f(ng * sf);
+    o.gs_win = need_gs_win ? f(ng * sf) : nullptr;
+    o.gconv = f((int64_t) ng * (g.gdp.conv - 1) * cc);
     o.rec_in = f((int64_t) ng * rows * cc), o.rec_conv = f((int64_t) ng * rows * cc), o.rec_ab = f((int64_t) ng * rows * ab);
     o.logits = f((int64_t) rows * g.n_vocab);
     o.h_last = f((rows + 1) * E);   // the previous state followed by the window, contiguous for MTP history
     o.pick = (int32_t*) a(4 * 2 * rows);
+    o.fold_kept = (int32_t*) a(16);
 }
 
 // A bump allocator over a region (null: counting only), 256-byte aligned pieces.
@@ -192,10 +195,10 @@ void lay_draft_own(Drafts& d, A&& a) {
     d.io = (int32_t*) a((2 * kMaxDrafts + 1) * 4);   // positions [kMaxDrafts], the anchor, the drafts [kMaxDrafts]
 }
 // The bytes of a session's fixed region.
-uint64_t fixed_bytes(const Geometry& g, bool mtp, int rows) {
+uint64_t fixed_bytes(const Geometry& g, bool mtp, int rows, bool need_gs_win) {
     Bump b;
     Own o;
-    lay_own(o, g, rows, b);
+    lay_own(o, g, rows, b, need_gs_win);
     if (mtp) {
         Drafts d;
         lay_draft_own(d, b);
@@ -232,8 +235,8 @@ uint64_t cell_bytes(const Geometry& g, KvFmt kv, bool mtp) {
     return sum;
 }
 
-uint64_t slot_bytes(const Geometry& g, bool mtp, int rows) {
-    return fixed_bytes(g, mtp, rows) + (64ull << 20);   // and its windows' graphs
+uint64_t slot_bytes(const Geometry& g, bool mtp, int rows, bool need_gs_win) {
+    return fixed_bytes(g, mtp, rows, need_gs_win) + (64ull << 20);   // and its windows' graphs
 }
 
 // The batched drafter's rows (BatchScratch::dr), `rows` at most.
@@ -475,11 +478,12 @@ bool Session::init(std::string& err) {
         if (mtp) mtp_cache_ = SdsaCache{(uint8_t*) at[2 * caches_.size()], (uint8_t*) at[2 * caches_.size() + 1], KvFmt::Bf16, cs_, 0};
     }
     // the state: one fixed region, backed with the first position (its pages zeroed; settle(0) clears the states)
-    uint8_t* fixed = (uint8_t*) pk_.add_fixed(fixed_bytes(g_, mtp, w_.R), err);
+    const bool need_gs_win = m_.batch_rows() > 0;
+    uint8_t* fixed = (uint8_t*) pk_.add_fixed(fixed_bytes(g_, mtp, w_.R, need_gs_win), err);
     if (!fixed) return false;
     Bump b{fixed, 0};
     Own o;
-    lay_own(o, g_, w_.R, b);
+    lay_own(o, g_, w_.R, b, need_gs_win);
     if (mtp) {
         const Drafts& d = m_.batch().draft;
         ds_.w = d.w, ds_.hin = d.hin, ds_.cat = d.cat, ds_.x = d.x, ds_.res = d.res, ds_.logits = d.logits, ds_.lp_scr = d.lp_scr, ds_.screen = d.screen;
@@ -488,14 +492,16 @@ bool Session::init(std::string& err) {
     gs_ = o.gs, gs_win_ = o.gs_win, gconv_ = o.gconv, rec_in_ = o.rec_in, rec_conv_ = o.rec_conv, rec_ab_ = o.rec_ab;
     gs_floats_ = (size_t) g_.gdp_layers() * g_.gdp.heads * kGdpV * kGdpK;
     logits_ = o.logits, lp_ = m_.batch().lp, h_last_ = o.h_last, tap_ = h_last_ + g_.n_embd, pick_ = o.pick;
+    fold_kept_d_ = o.fold_kept;
     void* h = nullptr;
-    if (cudaHostAlloc(&h, (size_t) kStage * 3 * w_.R * 4 + 32 * 4, cudaHostAllocDefault) != cudaSuccess) {
+    if (cudaHostAlloc(&h, (size_t) kStage * 3 * w_.R * 4 + (32 + kStage) * 4, cudaHostAllocDefault) != cudaSuccess) {
         err = "cannot pin the staging";
         return false;
     }
     pinned_.push_back(h);
     io_h_ = (int32_t*) h;
     pick_h_ = io_h_ + (size_t) kStage * 3 * w_.R;
+    fold_kept_h_ = pick_h_ + 32;
     if (m_.mtp()) {
         if (cudaHostAlloc(&h, 64 * 4 + (size_t) kMaxDrafts * bk::kLogprobStride * 4, cudaHostAllocDefault) != cudaSuccess) {
             err = "cannot pin the drafter's staging";
@@ -526,38 +532,51 @@ int64_t Session::keys_of(int64_t last) const {
 
 // The last window's first `kept` rows (its position says how many) into the kept DeltaProduct states, and the MTP
 // block's caches of the positions whose next token is now known.
-bool Session::settle(int64_t pos, std::string& err) {
+bool Session::settle(int64_t pos, std::string& err, bool allow_fold) {
     if (m_.tp2()) return settle_tp2(pos, err);
-    if (pos == 0) {   // a new conversation
+    GdpFoldState fs = fold_state();
+    const GdpSettlePlan plan = plan_gdp_settle(fs, pos, allow_fold, w_.R);
+    if (!plan.ok) {
+        if (win_rows_ == 0) {
+            err = "position " + std::to_string((long long) pos) + " is not where the conversation stands (" +
+                  std::to_string((long long) win_pos_) + ")";
+        } else {
+            err = "position " + std::to_string((long long) pos) + " is not reachable from the last window";
+        }
+        return false;
+    }
+    if (plan.action == GdpSettleAction::Zero) {   // a new conversation
         batch_logits_ = nullptr;
-        win_rows_ = 0;
+        load_fold_state(GdpFoldState{});
         mtp_next_ = 0;
         cudaMemsetAsync(gs_, 0, gs_floats_ * 4, stream_);
         cudaMemsetAsync(gconv_, 0, (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4, stream_);
         return true;
     }
-    if (win_rows_ == 0) {
-        if (pos != win_pos_) {
-            err = "position " + std::to_string((long long) pos) + " is not where the conversation stands (" +
-                  std::to_string((long long) win_pos_) + ")";
+    if (plan.action == GdpSettleAction::FlushFold) {
+        const GdpShape& gs = g_.gdp;
+        const int64_t cc = gs.conv_cols();
+        try {
+            gdp_commit(rec_conv_, rec_ab_, gs_, g_.gdp_layers(), plan.kept, gs, stream_, plan.stride);
+            gdp_conv_commit(rec_in_, cc, (int64_t) plan.stride * cc, gconv_, g_.gdp_layers(), plan.kept, gs, stream_);
+        } catch (const std::exception& e) {
+            err = e.what();
+            stale_ = true;
             return false;
         }
+        apply_gdp_settle(fs, pos, plan);
+        load_fold_state(fs);
         return true;
     }
-    const int64_t kept = pos - win_pos_;
-    if (kept < 1 || kept > win_rows_) {
-        err = "position " + std::to_string((long long) pos) + " is not reachable from the last window";
-        return false;
-    }
-    const int n = (int) kept;
+    if (!plan.had_window) return true;
+    const int n = plan.kept;
     m_.experts()->settle_rows(win_row0_, n);
     const GdpShape& gs = g_.gdp;
     const int64_t cc = gs.conv_cols();
-    const int stride = win_rows_ > kRows ? kSoloRows : kRows;
+    const int stride = plan.stride > 0 ? plan.stride : (win_rows_ > kRows ? kSoloRows : kRows);
     const int64_t from = std::max(mtp_next_, win_pos_ - 1), to = win_pos_ + n - 1;   // [from, to)
-    // For solo partial-acceptance windows, GDP state/conv commit uses disjoint buffers from mtp_history(w_, ...),
-    // so overlap GDP commit on side_ beside mtp_history on stream_.
-    const bool fork = !win_inplace_ && n < win_rows_ && win_rows_ <= kRows && m_.mtp() && from < to &&
+    // For solo materialized commits, overlap GDP commit on side_ beside mtp_history(w_, ...) on stream_.
+    const bool fork = plan.action == GdpSettleAction::CommitRecord && m_.mtp() && from < to &&
                       m_.slots() == 1 && m_.batch_rows() == 0 && segs_.empty() &&
                       !m_.experts()->peer() && side_ && fork_ev_ && join_ev_;
     const cudaStream_t gst = fork ? side_ : stream_;
@@ -577,26 +596,19 @@ bool Session::settle(int64_t pos, std::string& err) {
         drain.st = side_;
     }
     try {
-        if (n < win_rows_ && stride > kRows) {
-            // The multi-layer replay uses the batch stride. Replay a wider partial record one layer at a time.
-            const size_t sf = (size_t) gs.heads * kGdpV * kGdpK;
-            for (int l = 0; l < g_.gdp_layers(); ++l) {
-                const size_t first = (size_t) l * stride;
-                gdp_commit(rec_conv_ + first * cc, rec_ab_ + first * gs.heads * (1 + gs.n), gs_ + l * sf, 1, n, gs, gst);
+        if (plan.action == GdpSettleAction::CommitRecord) {
+            gdp_commit(rec_conv_, rec_ab_, gs_, g_.gdp_layers(), n, gs, gst, stride);
+        } else if (plan.action == GdpSettleAction::CommitFullWin) {
+            if (graphs_.empty()) {
+                // Batch windows read both addresses from the segment table staged each time.
+                // Once a solo graph captures them the two buffers must stay in their roles.
+                std::swap(gs_, gs_win_);
+            } else {
+                if (!ok(cudaMemcpyAsync(gs_, gs_win_, gs_floats_ * 4, cudaMemcpyDeviceToDevice, gst), "state copy"))
+                    return false;
             }
-        } else if (n < win_rows_) {
-            gdp_commit(rec_conv_, rec_ab_, gs_, g_.gdp_layers(), n, gs, gst);
-        } else if (win_inplace_) {
-            // The one-row window updated gs_ in place; gs_win_ was not written.
-        } else if (graphs_.empty()) {
-            // Batch windows read both addresses from the segment table staged each time.
-            // Once a solo graph captures them the two buffers must stay in their roles.
-            std::swap(gs_, gs_win_);
-        } else {
-            if (!ok(cudaMemcpyAsync(gs_, gs_win_, gs_floats_ * 4, cudaMemcpyDeviceToDevice, gst), "state copy"))
-                return false;
         }
-        if (!win_conv_inplace_) gdp_conv_commit(rec_in_, cc, (int64_t) stride * cc, gconv_, g_.gdp_layers(), n, gs, gst);
+        if (plan.commit_conv) gdp_conv_commit(rec_in_, cc, (int64_t) stride * cc, gconv_, g_.gdp_layers(), n, gs, gst);
         if (fork && !ok(cudaEventRecord(join_ev_, side_), "join record")) return false;
         if (m_.mtp()) {
             // the rows whose next token is known: the row before the window (h_last_) and the kept rows but the last
@@ -624,10 +636,8 @@ bool Session::settle(int64_t pos, std::string& err) {
         stale_ = true;
         return false;
     }
-    win_pos_ = pos;
-    win_rows_ = 0;
-    win_inplace_ = false;
-    win_conv_inplace_ = false;
+    apply_gdp_settle(fs, pos, plan);
+    load_fold_state(fs);
     return true;
 }
 

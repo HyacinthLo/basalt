@@ -355,7 +355,7 @@ std::string& tensor_link_mode();
 std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::string& err);
 /// The device bytes of a position's cells (every cache's, side by side) and of a slot's own state and graphs.
 uint64_t cell_bytes(const Geometry& g, KvFmt kv, bool mtp);
-uint64_t slot_bytes(const Geometry& g, bool mtp, int rows);
+uint64_t slot_bytes(const Geometry& g, bool mtp, int rows, bool need_gs_win = true);
 /// The tier's budget for shared scratch for `rows` batch rows (0: none). Count scores and attention separately
 /// for placement; scratch_bytes and batch_init reuse the same storage for the two phases.
 /// Without `need_lp` no row_logprobs scratch, without `need_draft_screen` / `need_draft_logits` no drafter head screen or

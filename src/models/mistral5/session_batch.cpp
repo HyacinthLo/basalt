@@ -142,10 +142,9 @@ void Session::batch_take(const model::BatchView& v, int i) {
         m_.experts()->end_window(v.w.rows, v.stream);
     }
     hist_.insert(hist_.end(), r.tokens, r.tokens + r.n_tokens);
-    win_pos_ = r.pos;
-    win_rows_ = sg.rows;
-    win_inplace_ = sg.rows == 1;
-    win_conv_inplace_ = sg.rows == 1;
+    GdpFoldState fs = fold_state();
+    note_batch_window(fs, r.pos, sg.rows, kRows);
+    load_fold_state(fs);
     win_row0_ = sg.row0;
     win_tok_.assign(r.tokens, r.tokens + r.n_tokens);
     const int h = v.head[i];

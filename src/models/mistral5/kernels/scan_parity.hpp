@@ -47,4 +47,83 @@ inline bool test_scan_bits() {
     return ok;
 }
 
+// Bitwise parity of folded solo decode (gdp_conv_prep_fold + gdp_scan_fold + gdp_save_rec + strided gdp_commit)
+// over a mixed speculative sequence (partial accept, full accept, wide >16 lookup, 1-row inplace, final flush).
+inline bool test_gdp_fold_bits() {
+    bool ok = true;
+    constexpr int kStride = 32;
+    const int win_rows[] = {5, 5, 17, 1, 4};
+    const int win_kept[] = {3, 5, 11, 1, 2};
+    constexpr int kSteps = 5;
+    int total_rows = 0;
+    for (int r : win_rows) total_rows += r;
+    for (int taps : {4, 3}) {
+        for (int n_steps : {3, 1}) {
+            GdpShape s;
+            s.heads = 8;
+            s.n = n_steps;
+            s.conv = taps;
+            const int C = s.conv_cols(), ABW = s.heads * (1 + s.n), OC = s.out_cols();
+            const int64_t ld = C + 64;
+            const size_t S = (size_t) OC * kGdpK, H_sz = (size_t) (taps - 1) * C;
+            const auto proj_h = seeded_uniform((size_t) total_rows * ld, -1.f, 1.f, 301u + (unsigned) taps * 10u + n_steps);
+            const auto w_h = seeded_uniform((size_t) C * taps, -0.5f, 0.5f, 302u + (unsigned) taps * 10u + n_steps);
+            const auto st0_h = seeded_uniform(H_sz, -1.f, 1.f, 303u + (unsigned) taps * 10u + n_steps);
+            const auto ab_h = seeded_uniform((size_t) total_rows * ABW, -2.f, 2.f, 304u + (unsigned) taps * 10u + n_steps);
+            const auto al_h = seeded_uniform((size_t) s.heads, -1.f, 1.f, 305u + (unsigned) taps * 10u + n_steps);
+            const auto dt_h = seeded_uniform((size_t) s.heads, -1.f, 1.f, 306u + (unsigned) taps * 10u + n_steps);
+            const auto S0_h = seeded_uniform(S, -0.2f, 0.2f, 307u + (unsigned) taps * 10u + n_steps);
+
+            float *d_proj = dev(proj_h), *d_w = dev(w_h), *d_al = dev(al_h), *d_dt = dev(dt_h);
+            // Reference path buffers
+            float *r_gs = dev(S0_h), *r_gs_win = zeros<float>(S), *r_gconv = dev(st0_h);
+            float *r_in = zeros<float>((size_t) kStride * C), *r_conv = zeros<float>((size_t) kStride * C);
+            float *r_ab = zeros<float>((size_t) kStride * ABW), *r_out = zeros<float>((size_t) kStride * OC);
+            // Folded path buffers
+            float *f_gs = dev(S0_h), *f_gconv = dev(st0_h);
+            float *f_rin = zeros<float>((size_t) kStride * C), *f_rconv = zeros<float>((size_t) kStride * C);
+            float *f_rab = zeros<float>((size_t) kStride * ABW);
+            float *f_wconv = zeros<float>((size_t) kStride * C), *f_wab = zeros<float>((size_t) kStride * ABW);
+            float *f_out = zeros<float>((size_t) kStride * OC);
+            int32_t* d_pk = zeros<int32_t>(1);
+
+            int row_off = 0, pending = 0;
+            for (int step = 0; step < kSteps; ++step) {
+                const int R = win_rows[step], K = win_kept[step];
+                // Reference window + immediate settle
+                cudaMemcpy(r_ab, ab_h.data() + (size_t) row_off * ABW, (size_t) R * ABW * sizeof(float), cudaMemcpyHostToDevice);
+                gdp_conv_prep(d_proj + (size_t) row_off * ld, ld, d_w, r_gconv, R, s, r_conv, r_in, r_ab, ABW, d_al, d_dt, nullptr);
+                gdp_scan(r_conv, r_ab, ABW, r_gs, R == 1 ? r_gs : r_gs_win, R, s, r_out, nullptr);
+                if (R > 1) gdp_commit(r_conv, r_ab, r_gs, 1, K, s, nullptr, kStride);
+                gdp_conv_commit(r_in, C, (int64_t) kStride * C, r_gconv, 1, K, s, nullptr);
+
+                // Folded window (consumes `pending` from previous step)
+                cudaMemcpy(d_pk, &pending, sizeof(int32_t), cudaMemcpyHostToDevice);
+                cudaMemcpy(f_wab, ab_h.data() + (size_t) row_off * ABW, (size_t) R * ABW * sizeof(float), cudaMemcpyHostToDevice);
+                gdp_conv_prep_fold(d_proj + (size_t) row_off * ld, ld, d_w, f_gconv, f_rin, R, d_pk, s, f_wconv, f_wab, ABW,
+                                   d_al, d_dt, nullptr);
+                gdp_scan_fold(f_wconv, f_wab, ABW, f_rconv, f_rab, f_gs, R, d_pk, s, f_out, nullptr);
+                if (R > 1) gdp_save_rec(f_wconv, f_wab, f_rconv, f_rab, R, s, nullptr);
+
+                ok &= host(f_out, (size_t) R * OC) == host(r_out, (size_t) R * OC);
+                pending = R == 1 ? 0 : K;
+                row_off += R;
+            }
+            // Flush final pending fold via strided gdp_commit + gdp_conv_commit (as checkpoint/prefill does).
+            if (pending > 0) {
+                gdp_commit(f_rconv, f_rab, f_gs, 1, pending, s, nullptr, kStride);
+                gdp_conv_commit(f_rin, C, (int64_t) kStride * C, f_gconv, 1, pending, s, nullptr);
+            }
+            ok &= host(f_gs, S) == host(r_gs, S);
+            ok &= host(f_gconv, H_sz) == host(r_gconv, H_sz);
+
+            for (float* p : {d_proj, d_w, d_al, d_dt, r_gs, r_gs_win, r_gconv, r_in, r_conv, r_ab, r_out,
+                             f_gs, f_gconv, f_rin, f_rconv, f_rab, f_wconv, f_wab, f_out})
+                cudaFree(p);
+            cudaFree(d_pk);
+        }
+    }
+    return ok;
+}
+
 }  // namespace basalt::models::mistral5::kernel_test
