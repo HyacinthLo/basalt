@@ -518,6 +518,13 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
             launch_pdl(native_gu_relu2_halfwarp_kernel<false>, ghw, dim3(256), 0, s, grp_ptr, grp_start, n_groups,
                        ent_tok, X, L, hq, (uint32_t*) nullptr);
     } else if (fused_relu2_1536) {
+        static std::atomic<bool> gu1536_carveout_set{false};
+        if (!gu1536_carveout_set.exchange(true, std::memory_order_relaxed)) {
+            (void) cudaFuncSetAttribute(native_gu_relu2_1536_kernel<true>, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                        cudaSharedmemCarveoutMaxShared);
+            (void) cudaFuncSetAttribute(native_gu_relu2_1536_kernel<false>, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                        cudaSharedmemCarveoutMaxShared);
+        }
         const dim3 ghw((unsigned) (L.n_ff / 32), (unsigned) gy);
         if (sparse_dn)
             launch_pdl(native_gu_relu2_1536_kernel<true>, ghw, dim3(256), 0, s, grp_ptr, grp_start, n_groups,

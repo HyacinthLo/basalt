@@ -521,7 +521,7 @@ void ext_parity_cases() {
         check(basalt::kernels::native_mxfp8_pairs(dw_p, K, M, scr, scr_b, packed) && packed,
               "native_mxfp8_pairs [M x K]: pack");
         bool pair_ok = true;
-        for (int nc : {1, 4, 8, 16, 32}) {
+        for (int nc : {1, 4, 5, 7, 8, 16, 32}) {
             basalt::kernels::native_mxfp8_mmvq(dw, dq, dy0, K, M, nc, s);
             basalt::kernels::native_mxfp8_paired_mmvq(dw_p, dq, dy1, K, M, nc, s);
             ck(cudaStreamSynchronize(s), "pair sync");
@@ -622,6 +622,7 @@ int main(int argc, char** argv) {
     native_case(make_matrix(46, 3072, 4096, 17), 9, false, 0x28cd5b5d19cbc9c3ULL);
     native_case(make_matrix(46, 3072, 6144, 22), 9, false);
     native_case(make_matrix(46, 3072, 12288, 20), 9, false, 0x4e87363ef64baf9dULL);
+    native_case(make_matrix(46, 4096, 5632, 23), 17, false);      // Flash 5632-wide STAGE=1 across CT=1 and CT=2
     ext_parity_cases();
     native_case(make_matrix(46, 1280, 5120, 1), 40, bench);
     native_case(make_matrix(46, 512, 5120, 2), 17, bench);

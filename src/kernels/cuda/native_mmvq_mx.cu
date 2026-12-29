@@ -483,6 +483,7 @@ __global__ void __launch_bounds__(32 * WPB) mx_mmvq_kernel(const uint8_t* __rest
                                                            int ncols) {
     __shared__ float s_part[8 * RPB * (WPB + 1)];
     pdl_launch_dependents();
+    constexpr int kStage = (TY == 46 && RPB == 16 && !PAIRS && !PK && (Width == 3072 || Width == 5632)) ? 1 : 0;
     if constexpr (Width == 1536) {
         // Each warp prefetches one short weight row while the producer finishes the activations.
         static_assert(TY == 46 && WPB == RPB);
@@ -492,11 +493,11 @@ __global__ void __launch_bounds__(32 * WPB) mx_mmvq_kernel(const uint8_t* __rest
         if (off < bytes)
             asm volatile("prefetch.global.L2 [%0];" :: "l"(W + (int64_t) row * bytes + off));
     }
-    pdl_wait();
+    if constexpr (kStage == 0) pdl_wait();
     if constexpr (Width) n_in = Width;
     (void) n_out;
     const int64_t x_col_words = (int64_t) (n_in / 32) * 9;
-    mx_mmvq_stage<TY, CT, WPB, BF16_U4, RPB, false, (Width == 1536), 0, PAIRS, PK>(
+    mx_mmvq_stage<TY, CT, WPB, BF16_U4, RPB, false, (Width == 1536 || kStage > 0), kStage, PAIRS, PK>(
         W, X, Y, n_in, ncols, x_col_words, (int64_t) ld_y, (int) blockIdx.x * RPB, (int) blockIdx.y * 8 * CT,
         (int) threadIdx.x, s_part);
 }
@@ -650,6 +651,8 @@ void launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_o
         } else if (ct == 2) {
             if (wide_32w) {
                 launch_pdl(mx_mmvq_kernel<46, 2, 32, false, 16>, grid, dim3(1024), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
+            } else if (mid_16w && n_in == 5632) {
+                launch_pdl(mx_mmvq_kernel<46, 2, 16, false, 16, 5632>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
             } else if (mid_16w) {
                 launch_pdl(mx_mmvq_kernel<46, 2, 16, false, 16>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
             } else {
@@ -842,10 +845,8 @@ void native_mxfp8_paired_mmvq(const uint8_t* w, const void* xq, float* y, int n_
     const auto* x = static_cast<const uint32_t*>(xq);
     const auto s = static_cast<cudaStream_t>(stream);
     const dim3 grid((unsigned) (n_out / 16));
-    if (ncols <= 4) {
+    if (ncols <= 8) {
         dispatch_pair_down(w, x, y, n_in, n_out, ncols, s);
-    } else if (ncols <= 8) {
-        launch_pdl(mx_mmvq_kernel<46, 1, 16, false, 16, 0, true>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, n_out, ncols);
     } else if (ncols <= 16) {
         launch_pdl(mx_mmvq_kernel<46, 2, 16, false, 16, 0, true>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, n_out, ncols);
     } else {

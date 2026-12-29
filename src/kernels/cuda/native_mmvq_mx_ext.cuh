@@ -41,10 +41,11 @@ __device__ __forceinline__ unsigned conditional_word(const unsigned* p, unsigned
 
 __device__ __forceinline__ unsigned all_columns(unsigned word) {
     word |= __shfl_xor_sync(0xffffffffu, word, 4);
-    return word | __shfl_xor_sync(0xffffffffu, word, 8);
+    word |= __shfl_xor_sync(0xffffffffu, word, 8);
+    return word | __shfl_xor_sync(0xffffffffu, word, 16);
 }
 
-// Sparse paired MXFP8 GEMV for 1..4 columns (K a multiple of 512, M a multiple of 16): skips every weight pair whose
+// Sparse paired MXFP8 GEMV for 1..8 columns (K a multiple of 512, M a multiple of 16): skips every weight pair whose
 // Q8_1 activation bytes are zero across all live columns while preserving exact dense accumulation order.
 template <int K>
 __global__ void __launch_bounds__(512, 2)
@@ -56,7 +57,7 @@ pair_down(const unsigned char* __restrict__ w, const unsigned* __restrict__ x, f
     constexpr int nb = K / 32;
     const int r = blockIdx.x;
     const int tid = threadIdx.x, wp = tid / 32, lane = tid % 32, g = lane / 4, t = lane % 4;
-    const int c = g % 4 < t_count ? g % 4 : 0;
+    const int c = g < t_count ? g : 0;
     const unsigned* xg = x + 9 * nb * c;
     const unsigned* x0 = x + 9 * nb * (t * 2 < t_count ? t * 2 : 0);
     const unsigned* x1 = x + 9 * nb * (t * 2 + 1 < t_count ? t * 2 + 1 : 0);
