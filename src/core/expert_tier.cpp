@@ -702,7 +702,7 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
         const int nl = blocks_.hi[c] - blocks_.lo[c];
         if (split_.on())
             basalt::log::info(s_.area.c_str(), "peer GPU %d: %lld experts (%d in each of %d layers)", peers_[c]->device(),
-                              (long long) split_.per[c] * n_layers_, split_.per[c], n_layers_);
+                              (long long) split_.per[c] * peer_layer_end(), split_.per[c], peer_layer_end());
         else if (peers_.size() == 1)
             basalt::log::info(s_.area.c_str(), "peer GPU %d: %lld experts", peers_[c]->device(), (long long) nl * homes_.peer);
         else
