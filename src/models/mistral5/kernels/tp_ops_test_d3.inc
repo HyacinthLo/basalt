@@ -192,7 +192,7 @@ void test_mx_pair_and_full32(cudaStream_t st) {
         dw_pair.up(hw);
         bool packed = false;
         CK(cudaSetDevice(0));
-        const bool ok_pack = bk::native_mxfp8_pairs(dw_pair.p, K, scr.p, scr.n, packed);
+        const bool ok_pack = bk::native_mxfp8_pairs(dw_pair.p, K, 3072, scr.p, scr.n, packed);
         expect(ok_pack && packed, "native_mxfp8_pairs K=%d packed=%d", K, (int) packed);
         for (int nc : {1, 2, 4, 8, 16, 32}) {
             std::vector<float> hx((size_t) nc * K, 0.f);
@@ -203,7 +203,7 @@ void test_mx_pair_and_full32(cudaStream_t st) {
             dx.up(hx);
             bk::native_quantize_q8_1(dx.p, dq.p, K, nc, st);
             bk::native_mxfp8_mmvq(dw_orig.p, dq.p, dy0.p, K, 3072, nc, st);
-            bk::native_mxfp8_paired_mmvq(dw_pair.p, dq.p, dy1.p, K, nc, st);
+            bk::native_mxfp8_paired_mmvq(dw_pair.p, dq.p, dy1.p, K, 3072, nc, st);
             CK(cudaStreamSynchronize(st));
             const auto a = dy0.down(), b = dy1.down();
             int diff = 0;
@@ -225,13 +225,14 @@ void test_mx_pair_and_full32(cudaStream_t st) {
             DBuf<uint8_t> dbad(0, wbytes);
             dbad.up(bad);
             bool pbad = true;
-            expect(bk::native_mxfp8_pairs(dbad.p, K, scr.p, scr.n, pbad) && !pbad && dbad.down() == bad,
+            expect(bk::native_mxfp8_pairs(dbad.p, K, 3072, scr.p, scr.n, pbad) && !pbad && dbad.down() == bad,
                    "native_mxfp8_pairs NaN rejection");
         }
     }
-    // 2. Unpaired native_mxfp8_full32 across TP=2 decode shapes at ncols=32.
+    // 2. Unpaired native_mxfp8_full32 across 3072 and 5632 decode shapes at ncols=32.
     struct Shape32 { int K, M; };
-    for (Shape32 sh : {Shape32{3072, 2048}, Shape32{3072, 9216}, Shape32{1536, 3072}, Shape32{2048, 3072}, Shape32{6144, 3072}}) {
+    for (Shape32 sh : {Shape32{3072, 2048}, Shape32{3072, 9216}, Shape32{1536, 3072}, Shape32{2048, 3072},
+                       Shape32{6144, 3072}, Shape32{5632, 7168}, Shape32{5120, 5632}, Shape32{7168, 5632}}) {
         DBuf<uint8_t> dw(0, (size_t) sh.M * (sh.K / 128) * 132), dq(0, (size_t) 32 * (sh.K / 32) * 36),
             scr(0, (size_t) sh.K * 36 + 256);
         DBuf<float> dy0(0, (size_t) 32 * sh.M), dy1(0, (size_t) 32 * sh.M);
@@ -296,7 +297,7 @@ void bench_d3(cudaStream_t st0) {
         dw0.up(hw);
         dw1.up(hw);
         bool packed = false;
-        (void) bk::native_mxfp8_pairs(dw1.p, K, scr.p, scr.n, packed);
+        (void) bk::native_mxfp8_pairs(dw1.p, K, 3072, scr.p, scr.n, packed);
         std::vector<float> hx((size_t) 32 * K, 0.f);
         for (size_t i = 0; i < hx.size(); ++i) if (g.below(100) < 20) hx[i] = g.uni(0.f, 4.f);
         dx.up(hx);
@@ -308,7 +309,7 @@ void bench_d3(cudaStream_t st0) {
             });
             const double b = d3_time(st0, [&](cudaStream_t st) {
                 if (nc == 32) bk::native_mxfp8_full32(dw1.p, dq.p, dy.p, K, 3072, true, scr.p, scr.n, st);
-                else bk::native_mxfp8_paired_mmvq(dw1.p, dq.p, dy.p, K, nc, st);
+                else bk::native_mxfp8_paired_mmvq(dw1.p, dq.p, dy.p, K, 3072, nc, st);
             });
             std::printf("  K %4d nc %2d: %6.2f | %6.2f  (%.3fx)\n", K, nc, a, b, b / a);
         }

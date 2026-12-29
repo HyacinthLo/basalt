@@ -44,17 +44,16 @@ __device__ __forceinline__ unsigned all_columns(unsigned word) {
     return word | __shfl_xor_sync(0xffffffffu, word, 8);
 }
 
-// Sparse paired MXFP8 GEMV for 1..4 columns (K a multiple of 512, M = 3072): skips every weight pair whose
+// Sparse paired MXFP8 GEMV for 1..4 columns (K a multiple of 512, M a multiple of 16): skips every weight pair whose
 // Q8_1 activation bytes are zero across all live columns while preserving exact dense accumulation order.
 template <int K>
 __global__ void __launch_bounds__(512, 2)
-pair_down(const unsigned char* __restrict__ w, const unsigned* __restrict__ x, float* __restrict__ y, int t_count) {
+pair_down(const unsigned char* __restrict__ w, const unsigned* __restrict__ x, float* __restrict__ y, int M, int t_count) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     __shared__ float partial[16 * 128];
     pdl_launch_dependents();
     pdl_wait();
     constexpr int nb = K / 32;
-    constexpr int M = 3072;
     const int r = blockIdx.x;
     const int tid = threadIdx.x, wp = tid / 32, lane = tid % 32, g = lane / 4, t = lane % 4;
     const int c = g % 4 < t_count ? g % 4 : 0;
@@ -111,7 +110,7 @@ pair_down(const unsigned char* __restrict__ w, const unsigned* __restrict__ x, f
         y[(size_t) (tid / 16) * M + 16 * r + (tid % 16)] = __fadd_rn(l, h);
     }
 #else
-    (void) w; (void) x; (void) y; (void) t_count;
+    (void) w; (void) x; (void) y; (void) M; (void) t_count;
     __trap();
 #endif
 }
@@ -251,4 +250,65 @@ void product32(const uint8_t* w, const uint32_t* x, float* y, int rows, void* sc
     auto* input = static_cast<Set32<K>*>(scratch);
     launch_pdl(pack_columns<K>, dim3(K / 32), dim3(128), 0, s, x, input);
     launch_pdl(mx_packed32_kernel<K, PAIRS, WPB>, dim3(rows / 16), dim3(32 * WPB), 0, s, w, input, y, rows);
+}
+
+constexpr bool paired_shape_supported(int n_in, int n_out) {
+    return n_out > 0 && (n_out % 16) == 0 &&
+           (n_in == 2048 || n_in == 3584 || n_in == 4096 || n_in == 6144 || n_in == 7168 || n_in == 11264 ||
+            n_in == 12288 || n_in == 22528);
+}
+
+inline void dispatch_pair_down(const uint8_t* w, const uint32_t* x, float* y, int n_in, int n_out, int ncols,
+                               cudaStream_t s) {
+    const dim3 grid((unsigned) (n_out / 16));
+    switch (n_in) {
+        case 2048:  launch_pdl(pair_down<2048>, grid, dim3(512), 0, s, w, x, y, n_out, ncols); break;
+        case 3584:  launch_pdl(pair_down<3584>, grid, dim3(512), 0, s, w, x, y, n_out, ncols); break;
+        case 4096:  launch_pdl(pair_down<4096>, grid, dim3(512), 0, s, w, x, y, n_out, ncols); break;
+        case 6144:  launch_pdl(pair_down<6144>, grid, dim3(512), 0, s, w, x, y, n_out, ncols); break;
+        case 7168:  launch_pdl(pair_down<7168>, grid, dim3(512), 0, s, w, x, y, n_out, ncols); break;
+        case 11264: launch_pdl(pair_down<11264>, grid, dim3(512), 0, s, w, x, y, n_out, ncols); break;
+        case 12288: launch_pdl(pair_down<12288>, grid, dim3(512), 0, s, w, x, y, n_out, ncols); break;
+        default:    launch_pdl(pair_down<22528>, grid, dim3(512), 0, s, w, x, y, n_out, ncols); break;
+    }
+}
+
+inline bool dispatch_full32(const uint8_t* w, const uint32_t* x, float* y, int K, int rows, bool paired,
+                            void* scratch, cudaStream_t s) {
+    if (K == 3072 && !paired && rows >= 2048 && rows <= 262144) {
+        product32<3072, false, 16>(w, x, y, rows, scratch, s);
+    } else if (K == 5632 && !paired && rows >= 1536 && rows <= 262144) {
+        product32<5632, false, 16>(w, x, y, rows, scratch, s);
+    } else if (rows == 3072 && K == 1536 && !paired) {
+        product32<1536, false, 8>(w, x, y, rows, scratch, s);
+    } else if (rows == 3072 && K == 2048 && !paired) {
+        product32<2048, false, 8>(w, x, y, rows, scratch, s);
+    } else if (rows == 3072 && K == 2048 && paired) {
+        product32<2048, true, 8>(w, x, y, rows, scratch, s);
+    } else if ((rows == 3072 || rows == 5632) && K == 4096 && !paired) {
+        product32<4096, false, 16>(w, x, y, rows, scratch, s);
+    } else if (rows == 3072 && K == 4096 && paired) {
+        product32<4096, true, 8>(w, x, y, rows, scratch, s);
+    } else if (rows == 5632 && K == 5120 && !paired) {
+        product32<5120, false, 16>(w, x, y, rows, scratch, s);
+    } else if (rows == 3072 && K == 6144 && !paired) {
+        product32<6144, false, 16>(w, x, y, rows, scratch, s);
+    } else if (rows == 3072 && K == 6144 && paired) {
+        product32<6144, true, 8>(w, x, y, rows, scratch, s);
+    } else if (rows == 5632 && K == 7168 && !paired) {
+        product32<7168, false, 16>(w, x, y, rows, scratch, s);
+    } else if (rows == 5632 && K == 7168 && paired) {
+        product32<7168, true, 8>(w, x, y, rows, scratch, s);
+    } else if (rows == 5632 && K == 3584 && paired) {
+        product32<3584, true, 8>(w, x, y, rows, scratch, s);
+    } else if (rows == 5632 && K == 11264 && paired) {
+        product32<11264, true, 8>(w, x, y, rows, scratch, s);
+    } else if (rows == 3072 && K == 12288 && paired) {
+        product32<12288, true, 8>(w, x, y, rows, scratch, s);
+    } else if (rows == 5632 && K == 22528 && paired) {
+        product32<22528, true, 8>(w, x, y, rows, scratch, s);
+    } else {
+        return false;
+    }
+    return true;
 }

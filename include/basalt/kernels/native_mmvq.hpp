@@ -160,11 +160,13 @@ void native_mxfp8_mmvq(const void* weights, const void* x_q8_1, float* y, int n_
 size_t native_mxfp8_packed_bytes(int n_in, int ncols);
 void native_mxfp8_pack_act(const void* x_q8_1, void* packed, int n_in, int ncols, void* stream);
 void native_mxfp8_mmvq_packed(const void* weights, const void* packed, float* y, int n_in, int n_out, int ncols, void* stream);
-/// Rearrange a 3072 x {2048, 4096, 6144, 12288} MXFP8 matrix in place into 16-row paired tiles using temporary device
-/// scratch (size + 4 bytes). Leaves weights untouched with packed=false if any non-finite E4M3 code is found.
-bool native_mxfp8_pairs(uint8_t* weights, int n_in, void* scratch, size_t bytes, bool& packed);
-/// Paired-layout MXFP8 MMVQ (3072 output rows, K in {2048, 4096, 6144, 12288}, ncols 1..32; skips zero pairs at 1..4).
-void native_mxfp8_paired_mmvq(const uint8_t* w, const void* xq, float* y, int n_in, int ncols, void* stream);
+/// Rearrange an n_out x K MXFP8 matrix (n_out a multiple of 16, K in {2048, 3584, 4096, 6144, 7168, 11264, 12288,
+/// 22528}) in place into 16-row paired tiles using temporary device scratch (size + 4 bytes). Leaves weights untouched
+/// with packed=false if any non-finite E4M3 code is found.
+bool native_mxfp8_pairs(uint8_t* weights, int n_in, int n_out, void* scratch, size_t bytes, bool& packed);
+/// Paired-layout MXFP8 MMVQ (n_out a multiple of 16, K in {2048, 3584, 4096, 6144, 7168, 11264, 12288, 22528},
+/// ncols 1..32; skips zero pairs at 1..4).
+void native_mxfp8_paired_mmvq(const uint8_t* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
 /// Single-pass 32-column packed-activation MXFP8 GEMV using 128B-aligned disjoint scratch (>= K * 36 bytes).
 bool native_mxfp8_full32(const uint8_t* w, const void* xq, float* y, int K, int rows, bool paired,
                          void* scratch, size_t bytes, void* stream);

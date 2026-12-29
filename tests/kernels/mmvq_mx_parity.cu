@@ -496,12 +496,15 @@ void ext_parity_cases() {
         for (float& v : x) v = nd(rng);
         return x;
     };
-    // 1. paired_mmvq + full32 (unpaired & paired) + strided across every paired K width {2048, 4096, 6144, 12288}.
-    for (int K : {2048, 4096, 6144, 12288}) {
-        const int M = 3072;
+    // 1. paired_mmvq + full32 (unpaired & paired) + strided across 3072 and 5632 paired shapes.
+    struct PairCase { int M, K; bool unpaired_full32; };
+    for (PairCase pc : {PairCase{3072, 2048, true}, PairCase{3072, 4096, true}, PairCase{3072, 6144, true},
+                        PairCase{3072, 12288, false}, PairCase{5632, 3584, false}, PairCase{5632, 7168, true},
+                        PairCase{5632, 11264, false}, PairCase{5632, 22528, false}}) {
+        const int M = pc.M, K = pc.K;
         const size_t qrow = (size_t) (K / 32) * 36;
-        auto m = make_matrix(46, M, K, 41 + K / 1024);
-        auto x = rand_x(K * 32, 42 + K / 1024);
+        auto m = make_matrix(46, M, K, 41 + K / 512 + M / 128);
+        auto x = rand_x(K * 32, 42 + K / 512 + M / 128);
         for (int c = 0; c < 32; ++c)
             for (int i = 0; i < K; ++i)
                 if ((i + c) % 3 == 0) x[(size_t) c * K + i] = 0.0f;
@@ -515,38 +518,38 @@ void ext_parity_cases() {
         ck(cudaMalloc(&dy1, (size_t) M * 32 * 4), "ext dy1");
         native_quantize_q8_1(dx, dq, K, 32, s);
         bool packed = false;
-        check(basalt::kernels::native_mxfp8_pairs(dw_p, K, scr, scr_b, packed) && packed,
-              "native_mxfp8_pairs [3072 x K]: pack");
+        check(basalt::kernels::native_mxfp8_pairs(dw_p, K, M, scr, scr_b, packed) && packed,
+              "native_mxfp8_pairs [M x K]: pack");
         bool pair_ok = true;
         for (int nc : {1, 4, 8, 16, 32}) {
             basalt::kernels::native_mxfp8_mmvq(dw, dq, dy0, K, M, nc, s);
-            basalt::kernels::native_mxfp8_paired_mmvq(dw_p, dq, dy1, K, nc, s);
+            basalt::kernels::native_mxfp8_paired_mmvq(dw_p, dq, dy1, K, M, nc, s);
             ck(cudaStreamSynchronize(s), "pair sync");
             const auto a = host(dy0, (size_t) M * nc), b = host(dy1, (size_t) M * nc);
             pair_ok &= std::memcmp(a.data(), b.data(), a.size() * 4) == 0;
         }
-        check(pair_ok, "native_mxfp8_paired_mmvq [3072 x K]: bitwise exact (1..32)");
+        check(pair_ok, "native_mxfp8_paired_mmvq [M x K]: bitwise exact (1..32)");
         basalt::kernels::native_mxfp8_mmvq(dw, dq, dy0, K, M, 32, s);
         const auto ref32 = host(dy0, (size_t) M * 32);
-        if (K != 12288) {
+        if (pc.unpaired_full32) {
             bool f32_u = basalt::kernels::native_mxfp8_full32(dw, dq, dy1, K, M, false, scr, scr_b, s);
             ck(cudaStreamSynchronize(s), "full32 u");
             f32_u &= std::memcmp(ref32.data(), host(dy1, (size_t) M * 32).data(), (size_t) M * 32 * 4) == 0;
-            check(f32_u, "native_mxfp8_full32 [3072 x K]: unpaired bitwise exact");
+            check(f32_u, "native_mxfp8_full32 [M x K]: unpaired bitwise exact");
         } else {
             check(!basalt::kernels::native_mxfp8_full32(dw, dq, dy1, K, M, false, scr, scr_b, s),
-                  "native_mxfp8_full32 [3072 x 12288]: unpaired cleanly declined");
+                  "native_mxfp8_full32 [M x K]: unpaired cleanly declined");
         }
         bool f32_p = basalt::kernels::native_mxfp8_full32(dw_p, dq, dy1, K, M, true, scr, scr_b, s);
         ck(cudaStreamSynchronize(s), "full32 p");
         f32_p &= std::memcmp(ref32.data(), host(dy1, (size_t) M * 32).data(), (size_t) M * 32 * 4) == 0;
-        check(f32_p, "native_mxfp8_full32 [3072 x K]: paired bitwise exact");
-        if (K == 4096) {
+        check(f32_p, "native_mxfp8_full32 [M x K]: paired bitwise exact");
+        if ((M == 3072 && K == 4096) || (M == 5632 && K == 7168)) {
             auto bad = m.bytes;
             bad[4] = 0x7f;
             uint8_t* dbad = dev(bad);
             bool pbad = true;
-            check(basalt::kernels::native_mxfp8_pairs(dbad, K, scr, scr_b, pbad) && !pbad &&
+            check(basalt::kernels::native_mxfp8_pairs(dbad, K, M, scr, scr_b, pbad) && !pbad &&
                       host(dbad, bad.size()) == bad,
                   "native_mxfp8_pairs: non-finite E4M3 rejected untouched");
             ck(cudaFree(dbad), "f");
