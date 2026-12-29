@@ -66,11 +66,11 @@ __device__ __forceinline__ uint2 e4m3x4_to_bf16x4(uint32_t c4) {
 __device__ __forceinline__ uint2 int8x4_to_bf16x4(uint32_t c4) {
     const uint32_t u4 = c4 ^ 0x80808080u;
     constexpr float kBias = -(8388608.0f + 128.0f);   // -(2^23 + 128)
-    const float f0 = __uint_as_float(__byte_perm(u4, 0x4B000000u, 0x7650u)) + kBias;
-    const float f1 = __uint_as_float(__byte_perm(u4, 0x4B000000u, 0x7651u)) + kBias;
-    const float f2 = __uint_as_float(__byte_perm(u4, 0x4B000000u, 0x7652u)) + kBias;
-    const float f3 = __uint_as_float(__byte_perm(u4, 0x4B000000u, 0x7653u)) + kBias;
-    return make_uint2(pack_bf16(f0, f1), pack_bf16(f2, f3));
+    const uint32_t lo = pack_bf16(__uint_as_float(__byte_perm(u4, 0x4B000000u, 0x7650u)) + kBias,
+                                  __uint_as_float(__byte_perm(u4, 0x4B000000u, 0x7651u)) + kBias);
+    const uint32_t hi = pack_bf16(__uint_as_float(__byte_perm(u4, 0x4B000000u, 0x7652u)) + kBias,
+                                  __uint_as_float(__byte_perm(u4, 0x4B000000u, 0x7653u)) + kBias);
+    return make_uint2(lo, hi);
 }
 
 template <KvFmt F>
@@ -184,11 +184,10 @@ __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, con
     const int grp = warp >> 2, wq = warp & 3;
     const int kk0 = tid >> 4, kk1 = kk0 + 16;
     const int e_off = (tid & 15) * 16;
-    const bool use_sel = sel_remapped || n > top_k;
-    const int32_t* sel_r = sel + (size_t) r * top_k;
+    const int32_t* sel_r = (sel_remapped || n > top_k) ? (sel + (size_t) r * top_k) : nullptr;
 
     auto key_at = [&](int32_t t_base, int kk) -> int32_t {
-        return use_sel ? __ldg(sel_r + t_base + kk) : t_base + kk;
+        return sel_r ? __ldg(sel_r + t_base + kk) : t_base + kk;
     };
     auto load_scales = [&](int32_t t_base, int nt_cur) -> float4 {
         if (tid >= kAttnKeys || tid >= nt_cur) return make_float4(0.f, 0.f, 0.f, 0.f);
