@@ -185,8 +185,8 @@ __device__ __forceinline__ void sp_entry(const uint8_t* __restrict__ wd, int n_e
 
 // Grid (n_embd / (64 * CH), entries striding: block row y takes the call's entries y, y + gridDim.y, ...), 32 * kSpWarps
 // threads, sp_smem_bytes(n_ff / 32, CH) of dynamic shared memory.
-template<bool DEP, int CH>
-__global__ void __launch_bounds__(kSpWarps * 32, kSpMinBlocks) native_down_colmajor_sparse_kernel(
+template<bool DEP, int CH, int MIN_BLKS = kSpMinBlocks>
+__global__ void __launch_bounds__(kSpWarps * 32, MIN_BLKS) native_down_colmajor_sparse_kernel(
     const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
     const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_dst, const block_q8_1* __restrict__ hq,
     const uint32_t* __restrict__ act_mask, NativeExpertLayout L, float* __restrict__ out) {
@@ -272,24 +272,24 @@ inline bool mxfp4_down_sparse_usable(const NativeExpertLayout& L) {
 }
 
 // The smem opt-in, once a device per kernel instance.
-template<bool DEP, int CH>
+template<bool DEP, int CH, int MIN_BLKS>
 inline bool sp_opt_in(size_t smem) {
     if (smem <= 48 * 1024) return true;
-    if (cuda_launch::ensure_dynamic_smem<native_down_colmajor_sparse_kernel<DEP, CH>>(96 * 1024) != cudaSuccess) {
+    if (cuda_launch::ensure_dynamic_smem<native_down_colmajor_sparse_kernel<DEP, CH, MIN_BLKS>>(96 * 1024) != cudaSuccess) {
         (void) cudaGetLastError();
         return false;
     }
     return true;
 }
 
-template<int CH>
-inline void launch_down_sparse_ch(unsigned gy, cudaStream_t s, bool dep, const unsigned long long* grp_ptr,
-                                  const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
-                                  const block_q8_1* hq, const uint32_t* act_mask, const NativeExpertLayout& L, float* out) {
-    const size_t smem = sp_smem_bytes((int) (L.n_ff / 32), CH);
+template<int CH, int MIN_BLKS>
+inline void launch_down_sparse_blk(unsigned gy, cudaStream_t s, bool dep, size_t smem,
+                                   const unsigned long long* grp_ptr, const int32_t* grp_start,
+                                   const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq,
+                                   const uint32_t* act_mask, const NativeExpertLayout& L, float* out) {
     const dim3 grid((unsigned) (L.n_embd / (64 * CH)), gy);
     if (dep) {
-        if (!sp_opt_in<true, CH>(smem)) {
+        if (!sp_opt_in<true, CH, MIN_BLKS>(smem)) {
             basalt::log::error("basalt", "native_down_colmajor_sparse: dynamic shared memory opt-in (%zu B) failed", smem);
             std::exit(1);
         }
@@ -303,16 +303,28 @@ inline void launch_down_sparse_ch(unsigned gy, cudaStream_t s, bool dep, const u
         cfg.stream = s;
         cfg.attrs = at;
         cfg.numAttrs = 1;
-        (void) cudaLaunchKernelEx(&cfg, native_down_colmajor_sparse_kernel<true, CH>, grp_ptr, grp_start, n_groups, ent_dst,
-                                  hq, act_mask, L, out);   // an error stays for the caller's check
+        (void) cudaLaunchKernelEx(&cfg, native_down_colmajor_sparse_kernel<true, CH, MIN_BLKS>, grp_ptr, grp_start,
+                                  n_groups, ent_dst, hq, act_mask, L, out);   // an error stays for the caller's check
     } else {
-        if (!sp_opt_in<false, CH>(smem)) {
+        if (!sp_opt_in<false, CH, MIN_BLKS>(smem)) {
             basalt::log::error("basalt", "native_down_colmajor_sparse: dynamic shared memory opt-in (%zu B) failed", smem);
             std::exit(1);
         }
-        native_down_colmajor_sparse_kernel<false, CH><<<grid, kSpWarps * 32, smem, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq,
-                                                                               act_mask, L, out);
+        native_down_colmajor_sparse_kernel<false, CH, MIN_BLKS><<<grid, kSpWarps * 32, smem, s>>>(
+            grp_ptr, grp_start, n_groups, ent_dst, hq, act_mask, L, out);
     }
+}
+
+template<int CH>
+inline void launch_down_sparse_ch(unsigned gy, cudaStream_t s, bool dep, const unsigned long long* grp_ptr,
+                                  const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
+                                  const block_q8_1* hq, const uint32_t* act_mask, const NativeExpertLayout& L, float* out) {
+    const size_t smem = sp_smem_bytes((int) (L.n_ff / 32), CH);
+    // Above 33 KiB at most two blocks share an SM; relax launch_bounds so the wider register budget avoids spills.
+    if (smem > 33 * 1024)
+        launch_down_sparse_blk<CH, 2>(gy, s, dep, smem, grp_ptr, grp_start, n_groups, ent_dst, hq, act_mask, L, out);
+    else
+        launch_down_sparse_blk<CH, kSpMinBlocks>(gy, s, dep, smem, grp_ptr, grp_start, n_groups, ent_dst, hq, act_mask, L, out);
 }
 
 inline void launch_down_sparse(unsigned gy, cudaStream_t s, bool dep, const unsigned long long* grp_ptr,

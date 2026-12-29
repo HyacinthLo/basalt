@@ -503,15 +503,27 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
         basalt::log::error("basalt", "native_expert_grouped: a gateless expert needs one type and n_ff %% 64 == 0");
         std::exit(1);
     }
-    // a gateless MXFP4 expert of latent 768: up rows, squared ReLU and q8_1 (and the sparse down's masks) in one kernel
-    const bool fused_relu2 = ACT == Act::Relu2 && t_relu2_fused && !v1 && !g_old_kernels && mxfp4_gu_relu2_halfwarp_usable(L);
-    if (fused_relu2) {
+    // a gateless MXFP4 expert of latent 768 or 1536: up rows, squared ReLU and q8_1 (and sparse down masks) in one kernel
+    const bool fused_relu2_768 =
+        ACT == Act::Relu2 && t_relu2_fused && !v1 && !g_old_kernels && mxfp4_gu_relu2_halfwarp_usable(L);
+    const bool fused_relu2_1536 =
+        ACT == Act::Relu2 && t_relu2_fused && !v1 && !g_old_kernels && mxfp4_gu_relu2_1536_usable(L);
+    const bool fused_relu2 = fused_relu2_768 || fused_relu2_1536;
+    if (fused_relu2_768) {
         const dim3 ghw((unsigned) (L.n_ff / 32), (unsigned) gy);
         if (sparse_dn)
             launch_pdl(native_gu_relu2_halfwarp_kernel<true>, ghw, dim3(256), 0, s, grp_ptr, grp_start, n_groups,
                        ent_tok, X, L, hq, act_mask);
         else
             launch_pdl(native_gu_relu2_halfwarp_kernel<false>, ghw, dim3(256), 0, s, grp_ptr, grp_start, n_groups,
+                       ent_tok, X, L, hq, (uint32_t*) nullptr);
+    } else if (fused_relu2_1536) {
+        const dim3 ghw((unsigned) (L.n_ff / 32), (unsigned) gy);
+        if (sparse_dn)
+            launch_pdl(native_gu_relu2_1536_kernel<true>, ghw, dim3(256), 0, s, grp_ptr, grp_start, n_groups,
+                       ent_tok, X, L, hq, act_mask);
+        else
+            launch_pdl(native_gu_relu2_1536_kernel<false>, ghw, dim3(256), 0, s, grp_ptr, grp_start, n_groups,
                        ent_tok, X, L, hq, (uint32_t*) nullptr);
     } else if (L.up_type != L.gu_type) {   // a mixed layer: the gu2 rows only
         if (v1 || !g_gu2 || g_old_kernels || !gu2_usable(L)) {

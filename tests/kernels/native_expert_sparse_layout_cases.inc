@@ -138,7 +138,7 @@ int check_down_sectors(const SpExperts& X, cudaStream_t s) {
 int check_down_colmajor(cudaStream_t s) {
     int failures = 0;
     const int nlist[] = {1, 2, 3, 4, 5, 8, 12};
-    for (const auto& [GH, GF] : {std::pair<int64_t, int64_t>{768, 4096}, {192, 4096}}) {
+    for (const auto& [GH, GF] : {std::pair<int64_t, int64_t>{768, 4096}, {192, 4096}, {1536, 7168}}) {
         SpExperts X(GH, GF, 8, 8, 21 + (int) GH);
         if (!X.ok) return failures + 1;
         constexpr int kTok = 48;
