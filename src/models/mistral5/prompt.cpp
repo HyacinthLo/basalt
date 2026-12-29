@@ -204,23 +204,47 @@ uint64_t PromptPath::layout_savings(int rows) const {
 
 void* PromptBuffers::take(size_t bytes, bool& ok) {
     if (!ok) return nullptr;
-    const size_t n = (std::max<size_t>(bytes, 16) + 255) & ~size_t(255);
-    if (n > left) return core::device_take(owned, bytes, ok);
-    // Carve from the end. The untouched prefix holds the shallowest displaced experts.
-    left -= n;
-    return base + left;
+    const size_t n = aligned(bytes);
+    if (counting) {
+        if (n <= left) {
+            left -= n;
+            return base ? (void*) (base + left) : reinterpret_cast<void*>(0x1000u + left);
+        }
+        dry_bytes += n;
+        dry_cursor += n;
+        return reinterpret_cast<void*>(0x100000000000ull + dry_cursor);
+    }
+    if (n <= left) {
+        // Carve from the end. The untouched prefix holds the shallowest displaced experts.
+        left -= n;
+        return base + left;
+    }
+    if (n <= slab_left) {
+        slab_left -= n;
+        return slab + slab_left;
+    }
+    return core::device_take(owned, bytes, ok);
+}
+
+void PromptBuffers::open_slab(size_t bytes) {
+    if (bytes == 0 || slab_left > 0) return;
+    bool ok = true;
+    void* p = core::device_take(owned, bytes, ok);
+    if (ok) {
+        slab = static_cast<uint8_t*>(p);
+        slab_left = bytes;
+    } else if (cudaPeekAtLastError() == cudaErrorMemoryAllocation) {
+        (void) cudaGetLastError();
+    }
 }
 
 cudaError_t PromptPath::alloc_all() {
     const Geometry& g = m_.geo();
     const int64_t R = rows_, P = R * g.n_used;
-    // When both fit in the loan, put work at the deep end. The first layers have many
-    // copies there and we can read them before work starts. On a smaller loan take staging first.
     const size_t bytes = staging_bytes();   // includes a zeroed page past the last blob
     const bool peer_direct = std::any_of(direct_.begin(), direct_.end(), [](char d) { return d != 0; });
     bool ok = true;
     // Peer-to-peer DMA requires cudaMalloc memory: ExpertTier's segmented VMM arena grants access only to the main card.
-    // Keep staging out of the loan when direct peer copies are active, falling back to the loan if free VRAM is tight.
     const auto take_staging = [&] {
         if (!peer_direct) return (uint8_t*) bufs_.take(bytes, ok);
         if (!ok) return (uint8_t*) nullptr;
@@ -239,37 +263,53 @@ cudaError_t PromptPath::alloc_all() {
         if (last == cudaErrorMemoryAllocation) (void) cudaGetLastError();
         return (uint8_t*) bufs_.take(bytes, ok);
     };
+    const auto lay_meta = [&](PromptBuffers& b, Work& wk, bool& rok, bool& alias_out, uint16_t*& r_act,
+                              uint16_t*& act, uint16_t*& o_act, int32_t*& b1, int32_t*& k1, ExpertBufs& eb,
+                              const void**& up, const void**& dn, void*& bws) {
+        const auto a = [&](size_t sz) { return b.take(sz, rok); };
+        const int64_t width = std::max<int64_t>(g.n_embd, (int64_t) g.n_head * g.head_dim);
+        const size_t half = (size_t) R * g.n_embd * sizeof(uint16_t);
+        alias_out = rok && wk.latn == wk.xr && 2 * g.gdp.out_cols() <= g.n_embd && mx::act_bytes(R, width) <= half &&
+                    input_bytes(g, R, true) <= 2 * half;
+        if (alias_out) {
+            r_act = reinterpret_cast<uint16_t*>(wk.routed);
+            act = reinterpret_cast<uint16_t*>(wk.upd);
+            o_act = reinterpret_cast<uint16_t*>(wk.xa) + R * g.n_embd;
+        } else {
+            r_act = act = o_act = (uint16_t*) a(input_bytes(g, R, true));
+        }
+        b1 = (int32_t*) a(8), k1 = (int32_t*) a(8);
+        eb.sort_scr = a(bk::moe_sort_scratch((int) P, g.n_expert));
+        eb.bounds = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
+        eb.tok = (int32_t*) a((size_t) P * 4), eb.dst = (int32_t*) a((size_t) P * 4);
+        eb.xq_h = wk.proj;
+        eb.blk = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
+        up = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
+        dn = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
+        bws = a(kBlasWorkspace);
+    };
     const bool deep = stage_n_ > 0 && !peer_direct && bufs_.left >= bytes + prompt_work_bytes(g, rows_, m_.context(), true);
     if (stage_n_ > 0 && !deep) staging_ = take_staging();
+    if (ok) {
+        // Count non-loan work and metadata once so they share one contiguous cudaMalloc slab instead of ~38 calls.
+        PromptBuffers dry;
+        dry.base = bufs_.base, dry.left = bufs_.left, dry.counting = true;
+        Work dw;
+        bool dok = work_layout(dw, g, rows_, m_.context(), dry);
+        if (dok && deep) (void) dry.take(bytes, dok);
+        bool d_alias = false;
+        uint16_t *dr = nullptr, *da = nullptr, *do_a = nullptr;
+        int32_t *db1 = nullptr, *dk1 = nullptr;
+        ExpertBufs deb{};
+        const void **dup = nullptr, **ddn = nullptr;
+        void* dbws = nullptr;
+        lay_meta(dry, dw, dok, d_alias, dr, da, do_a, db1, dk1, deb, dup, ddn, dbws);
+        if (dok && dry.dry_bytes > 0) bufs_.open_slab(dry.dry_bytes);
+    }
     if (ok) ok = work_layout(*w_, g, rows_, m_.context(), bufs_);
     if (ok && deep) staging_ = take_staging();
-    const auto a = [&](size_t b) { return bufs_.take(b, ok); };
-    // Keep the tier budget. Products run in order, so the router can borrow the routed
-    // output. Once the experts have been combined, the latent, indexer and key products
-    // can use the update if the normalized latent lives separately in xr. The products
-    // writing the update use xa beyond the scan output (attention has finished reading xa).
-    const int64_t width = std::max<int64_t>(g.n_embd, (int64_t) g.n_head * g.head_dim);
-    const size_t half = (size_t) R * g.n_embd * sizeof(uint16_t);
     own_scan_bufs_ = false;
-    inp_alias_ = ok && w_->latn == w_->xr && 2 * g.gdp.out_cols() <= g.n_embd && mx::act_bytes(R, width) <= half &&
-                 input_bytes(g, R, true) <= 2 * half;
-    if (inp_alias_) {
-        route_act_ = reinterpret_cast<uint16_t*>(w_->routed);
-        act_ = reinterpret_cast<uint16_t*>(w_->upd);
-        out_act_ = reinterpret_cast<uint16_t*>(w_->xa) + R * g.n_embd;
-    } else {
-        route_act_ = act_ = out_act_ = (uint16_t*) a(input_bytes(g, R, true));
-    }
-    bounds1_ = (int32_t*) a(8);
-    blk1_ = (int32_t*) a(8);
-    eb_.sort_scr = a(bk::moe_sort_scratch((int) P, g.n_expert));
-    eb_.bounds = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
-    eb_.tok = (int32_t*) a((size_t) P * 4), eb_.dst = (int32_t*) a((size_t) P * 4);
-    eb_.xq_h = w_->proj;
-    eb_.blk = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
-    up_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
-    dn_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
-    blas_ws_ = a(kBlasWorkspace);
+    lay_meta(bufs_, *w_, ok, inp_alias_, route_act_, act_, out_act_, bounds1_, blk1_, eb_, up_ptrs_, dn_ptrs_, blas_ws_);
     if (!ok) {
         const cudaError_t status = cudaGetLastError();
         return status == cudaSuccess ? cudaErrorUnknown : status;
@@ -286,8 +326,8 @@ void PromptPath::free_all() {
     file_on_ = false;
     for (void* p : bufs_.owned) cudaFree(p);
     bufs_.owned.clear();
-    bufs_.base = nullptr;
-    bufs_.left = 0;
+    bufs_.base = nullptr, bufs_.left = 0;
+    bufs_.slab = nullptr, bufs_.slab_left = 0;
     staging_ = nullptr;
     stage_n_ = 0;
     if (kv_stage_) {
@@ -605,25 +645,28 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     }
     pass_streams_.assign(1, w_->streams);
     pass_io_.assign(1, w_->io);
+    const size_t sb_bytes = PromptBuffers::aligned((size_t) rows_ * kStreams * g.n_embd * 4);
+    const size_t io_bytes = PromptBuffers::aligned((size_t) 2 * rows_ * 4);
     for (int s = 1; s < pass; ++s) {
         bool ok = true;
-        float* sb = (float*) bufs_.take((size_t) rows_ * kStreams * g.n_embd * 4, ok);
-        int32_t* io = ok ? (int32_t*) bufs_.take((size_t) 2 * rows_ * 4, ok) : nullptr;
+        uint8_t* chunk_buf = (uint8_t*) bufs_.take(sb_bytes + io_bytes, ok);
         if (!ok) {   // fewer chunks a pass: those that fit
             if (cudaGetLastError() == cudaErrorMemoryAllocation) break;
             free_all();
             err = "cannot allocate the prompt pass";
             return false;
         }
-        pass_streams_.push_back(sb);
-        pass_io_.push_back(io);
+        pass_streams_.push_back(reinterpret_cast<float*>(chunk_buf));
+        pass_io_.push_back(reinterpret_cast<int32_t*>(chunk_buf + sb_bytes));
     }
     if (tail_rows > 0) {   // the short last chunk's streams, sized to it; none when the card has no room for them
         bool ok = true;
-        float* sb = (float*) bufs_.take((size_t) tail_rows * kStreams * g.n_embd * 4, ok);
-        int32_t* io = ok ? (int32_t*) bufs_.take((size_t) 2 * rows_ * 4, ok) : nullptr;
+        const size_t tb_bytes = PromptBuffers::aligned((size_t) tail_rows * kStreams * g.n_embd * 4);
+        uint8_t* tail_buf = (uint8_t*) bufs_.take(tb_bytes + io_bytes, ok);
         if (ok) {
-            tail_streams_ = sb, tail_io_ = io, tail_rows_ = tail_rows;
+            tail_streams_ = reinterpret_cast<float*>(tail_buf);
+            tail_io_ = reinterpret_cast<int32_t*>(tail_buf + tb_bytes);
+            tail_rows_ = tail_rows;
         } else if (cudaGetLastError() != cudaErrorMemoryAllocation) {
             free_all();
             err = "cannot allocate the prompt pass";

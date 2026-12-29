@@ -156,4 +156,11 @@ inline double routed_layer_ms(const RoutedSplit& s, double copy_ms, double job_m
 /// can hide behind but not shorten. On a link fast enough that the card's own work outlasts the copies this is never true.
 inline bool routed_pays(double split, double card, double copies) { return split + (card < 0 ? split : card) < copies; }
 
+/// Initial per-job pool time before any routed read has been timed: prefer live decode pool throughput once available,
+/// falling back to the startup micro-probe so the first short prompt does not force a full off-card H2D sweep.
+inline double routed_cold_job_ms(double pool_ms, int64_t pool_bytes, uint64_t blob_bytes, double probed_job_ms) {
+    if (pool_bytes > 0 && pool_ms > 0.0 && blob_bytes > 0) return (double) blob_bytes * pool_ms / (double) pool_bytes;
+    return probed_job_ms > 0.0 ? probed_job_ms : 0.0;
+}
+
 }  // namespace basalt::models::mistral5

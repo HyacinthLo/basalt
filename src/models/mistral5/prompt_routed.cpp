@@ -69,12 +69,67 @@ void PromptPath::routed_measure() {
     if (gbps > 0 && cudaEventCreate(&pass_ev_[0]) == cudaSuccess && cudaEventCreate(&pass_ev_[1]) == cudaSuccess &&
         cudaEventCreate(&link_ev_[0]) == cudaSuccess && cudaEventCreate(&link_ev_[1]) == cudaSuccess) {
         copy_ms_.probed((double) m_.pack().experts[0].blob_bytes / (gbps * 1e6), all_locked_ ? 0 : held_copy_ms());
+        cold_job_ms_ = probe_pool_job_ms();
         choices_.open(g.n_moe, g.n_expert, g.n_used);
     } else {
         cudaGetLastError();
         copy_ms_.probed(-1, 0);
         basalt::log::warn("basalt mistral5", "prompt path: the link was not measured, every read copies all off-card experts in");
     }
+}
+
+// One-time micro-probe of the CPU pool on distinct off-card RAM blobs so the very first short prompt can run a routed
+// read before any decode batch has populated ExpertPool timing counters.
+double PromptPath::probe_pool_job_ms() const {
+    const Geometry& g = m_.geo();
+    core::ExpertTier* const tier = m_.tier();
+    bk::cpu::ExpertPool* const pool = tier ? tier->pool() : nullptr;
+    if (!pool || g.n_moe <= 0 || g.n_latent <= 0) return 0.0;
+    constexpr int kProbeJobs = 16;
+    std::vector<const uint8_t*> blobs;
+    blobs.reserve(kProbeJobs);
+    int probe_l = -1;
+    for (int l = 0; l < g.n_moe && (int) blobs.size() < kProbeJobs; ++l) {
+        if (probe_l >= 0 && tier->fmt(l).bytes != tier->fmt(probe_l).bytes) continue;
+        for (int e = 0; e < g.n_expert && (int) blobs.size() < kProbeJobs; ++e) {
+            if (!tier->locate(l, e).dev) {
+                if (const uint8_t* b = tier->ram_blob(l, e)) {
+                    if (probe_l < 0) probe_l = l;
+                    blobs.push_back(b);
+                }
+            }
+        }
+    }
+    if (probe_l < 0 || blobs.empty()) return 0.0;
+    const bk::cpu::NativeFmt& f = tier->fmt(probe_l);
+    const size_t act_bytes = (f.act_bytes + 63) & ~(size_t) 63;
+    auto* act = (uint8_t*) platform::alloc_aligned(act_bytes, 64);
+    if (!act) return 0.0;
+    // Zero-mean synthetic input keeps ReLU^2 sparsity realistic rather than all-zero fast-pathing sparse_down.
+    std::vector<float> x((size_t) g.n_latent);
+    for (int i = 0; i < g.n_latent; ++i) x[(size_t) i] = (float) (((uint32_t) i * 2654435761u) >> 24) * (1.0f / 128.0f) - 1.0f;
+    bk::cpu::native_quant_act(f, x.data(), act);
+    const int nj = (int) blobs.size();
+    std::vector<float> out((size_t) nj * bk::cpu::MAXT * g.n_latent, 0.f);
+    std::vector<bk::cpu::ExpertJobMulti> jobs((size_t) nj);
+    for (int j = 0; j < nj; ++j) {
+        jobs[(size_t) j].blob = blobs[(size_t) j];
+        jobs[(size_t) j].nt = bk::cpu::MAXT;
+        for (int t = 0; t < bk::cpu::MAXT; ++t) {
+            jobs[(size_t) j].nact[t] = act;
+            jobs[(size_t) j].out[t] = out.data() + ((size_t) j * bk::cpu::MAXT + t) * g.n_latent;
+        }
+    }
+    // Preserve decode pool telemetry counters while running the startup probe.
+    const double saved_gu = pool->ms_multi_gu, saved_dn = pool->ms_multi_down;
+    const int64_t saved_bytes = pool->multi_bytes;
+    pool->run_split_multi_native(f, jobs.data(), 1);   // wake pool threads
+    const auto t0 = std::chrono::steady_clock::now();
+    pool->run_split_multi_native(f, jobs.data(), nj);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    pool->ms_multi_gu = saved_gu, pool->ms_multi_down = saved_dn, pool->multi_bytes = saved_bytes;
+    platform::free_aligned(act);
+    return ms > 0.0 ? ms / (double) nj : 0.0;
 }
 
 // The link's time an expert from a layer the driver did not page-lock, by the host's clock, which such a copy holds; 0 when it cannot be taken.
@@ -170,11 +225,11 @@ bool PromptPath::routed_pays(int rows) {
         }
         timed_rows_ = 0;
     }
-    if (card_rows_ <= 0) {   // no routed read yet: what the pool's batches took so far, a job an expert's weights read once
+    if (card_rows_ <= 0) {   // no routed read yet: prefer live decode pool rate once available, else startup micro-probe
         const bk::cpu::ExpertPool* pool = tier->pool();
         const double ms = pool->ms_multi_gu + pool->ms_multi_down;
-        if (pool->multi_bytes <= 0 || ms <= 0) return false;
-        job_ms_ = (double) m_.pack().experts[0].blob_bytes * ms / (double) pool->multi_bytes;
+        job_ms_ = routed_cold_job_ms(ms, pool->multi_bytes, m_.pack().experts[0].blob_bytes, cold_job_ms_);
+        if (job_ms_ <= 0) return false;
     }
     std::vector<uint8_t> off((size_t) g.n_expert);
     double split = 0, copies = 0;

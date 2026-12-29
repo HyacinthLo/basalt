@@ -152,6 +152,11 @@ int main() {
     check(near(routed_layer_ms(s, 0.5, 0.07), 50 + 35) && near(routed_layer_ms(s, 0.1, 0.07), 70), "two turns: the second after the card");
     check(near(routed_turn_units(3, 20, 8), routed_units(20, 8)), "a turn's units are those of its jobs");
 
+    // cold routed job time uses live decode pool throughput once available, else falls back to the startup micro-probe
+    check(near(routed_cold_job_ms(0.0, 0, 12000000, 0.12), 0.12), "cold start falls back to startup pool probe");
+    check(near(routed_cold_job_ms(20.0, 1200000000, 12000000, 0.12), 0.2), "live decode pool throughput overrides startup probe");
+    check(near(routed_cold_job_ms(0.0, 0, 12000000, 0.0), 0.0), "missing live and probed timings disable routed reads");
+
     if (failures) return 1;
     std::printf("mistral5 routed split: ok\n");
     return 0;

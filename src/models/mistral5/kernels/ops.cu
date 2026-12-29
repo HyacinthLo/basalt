@@ -57,8 +57,10 @@ __device__ __forceinline__ float softplusf(float x) { return x > 20.0f ? x : log
 
 // The table may sit in host memory (a read there is one round trip over the bus), so a thread issues all its row's loads
 // before its first store, kUnroll values at a time.
-__global__ void __launch_bounds__(kThreads) embed_streams_kernel(const uint16_t* __restrict__ table, const int32_t* __restrict__ tokens,
+__global__ void __launch_bounds__(kThreads) embed_streams_kernel(const uint16_t* table, const int32_t* tokens,
                                                                   int width, int copies, float* __restrict__ out) {
+    bk::pdl_wait();
+    bk::pdl_launch_dependents();
     constexpr int kUnroll = 12;
     const int r = blockIdx.x;
     const uint16_t* row = table + (size_t) tokens[r] * width;
@@ -106,6 +108,7 @@ __global__ void __launch_bounds__(kThreads) latent_combine_kernel(const float* _
                                                                    int k, int width, const float* __restrict__ norm,
                                                                    float eps, float* __restrict__ out) {
     bk::pdl_wait();
+    bk::pdl_launch_dependents();
     // Ten experts at width 768 (3 cols/thread) or 1536 (6 cols/thread) keep their weighted sums in registers
     // through the norm reduction, in the same column and slot order for every row count.
     constexpr bool full = Cols > 0;
@@ -139,9 +142,11 @@ __global__ void __launch_bounds__(kThreads) latent_combine_kernel(const float* _
     }
 }
 
-__global__ void __launch_bounds__(kThreads) mtp_concat_kernel(const float* __restrict__ e, const float* __restrict__ h,
-                                                               const float* __restrict__ we, const float* __restrict__ wh,
-                                                               float eps, int width, float* __restrict__ out) {
+__global__ void __launch_bounds__(kThreads) mtp_concat_kernel(const float* e, const float* h, const float* we,
+                                                               const float* wh, float eps, int width,
+                                                               float* __restrict__ out) {
+    bk::pdl_wait();
+    bk::pdl_launch_dependents();
     const int r = blockIdx.x;
     const float* er = e + (size_t) r * width;
     const float* hr = h + (size_t) r * width;
@@ -292,6 +297,7 @@ __global__ void __launch_bounds__(kGdpK) gdp_conv_prep_kernel(const float* __res
     float wt[kMaxTaps];
     conv_taps(w, cols, taps, blockIdx.x, wt);
     bk::pdl_wait();
+    bk::pdl_launch_dependents();
     __shared__ float v[kGdpK];
     conv_prep_row(proj, ld, wt, state, cols, taps, out, in_copy, ab, ab, ld_ab, a_log, dt_bias, heads, n, decay_lb, blockIdx.y, blockIdx.x,
                   v);
@@ -478,13 +484,15 @@ unsigned elems_grid(int64_t n) { return (unsigned) std::min<int64_t>((n + 255) /
 
 void embed_streams(const uint16_t* table, const int32_t* tokens, int rows, int width, float* streams, void* stream) {
     if (rows <= 0) return;
-    embed_streams_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(table, tokens, width, kStreams, streams);
+    bk::launch_pdl(embed_streams_kernel, dim3((unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream,
+                   table, tokens, width, kStreams, streams);
     check("embed_streams");
 }
 
 void embed_rows(const uint16_t* table, const int32_t* tokens, int rows, int width, float* out, void* stream) {
     if (rows <= 0) return;
-    embed_streams_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(table, tokens, width, 1, out);
+    bk::launch_pdl(embed_streams_kernel, dim3((unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream,
+                   table, tokens, width, 1, out);
     check("embed_rows");
 }
 
@@ -526,7 +534,8 @@ void bf16_lo(const float* x, uint16_t* hi_lo, int64_t n, void* stream) {
 void mtp_concat(const float* e, const float* h, const float* we, const float* wh, float eps, int rows, int width,
                 float* out, void* stream) {
     if (rows <= 0) return;
-    mtp_concat_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(e, h, we, wh, eps, width, out);
+    bk::launch_pdl(mtp_concat_kernel, dim3((unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream,
+                   e, h, we, wh, eps, width, out);
     check("mtp_concat");
 }
 

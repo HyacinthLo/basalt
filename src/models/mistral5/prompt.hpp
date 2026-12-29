@@ -41,7 +41,15 @@ struct PromptBuffers {
     std::vector<void*> owned;
     uint8_t* base = nullptr;
     size_t left = 0;
+    uint8_t* slab = nullptr;
+    size_t slab_left = 0;
+    size_t dry_bytes = 0;
+    uintptr_t dry_cursor = 0;
+    bool counting = false;
+
+    static size_t aligned(size_t bytes) { return (std::max<size_t>(bytes, 16) + 255) & ~size_t(255); }
     void* take(size_t bytes, bool& ok);
+    void open_slab(size_t bytes);
 };
 
 /// The device buffers of a run of routed-expert products over up to max_pairs (row, slot) pairs.
@@ -325,6 +333,7 @@ private:
     void routed_measure();
     bool routed_pins_left(uint64_t& left) const;
     double held_copy_ms() const;
+    double probe_pool_job_ms() const;
     bool routed_open();
     void routed_close();
     void routed_end();
@@ -363,7 +372,7 @@ private:
     int link_timed_ = 0;                            // so many of them,
     bool link_locked_ = true;                       // from page-locked memory or not,
     bool all_locked_ = true;                        // the driver page-locked every layer that has an expert off the card,
-    double job_ms_ = 0, units_ = 0;                 // the pool's a full job (0 before its first batch; units_: those of its turn),
+    double job_ms_ = 0, cold_job_ms_ = 0, units_ = 0;   // the pool's a full job (startup probe until live batches run; units_: those of its turn),
     double card_ms_ = 0, card_rows_ = 0;            // and the card's a layer until its choices are back, over as many rows
     double pass_ms_ = 0;                            // the least a row and layer took in a pass: the card's part is not longer
     cudaEvent_t pass_ev_[2] = {nullptr, nullptr};   // around a pass's layers,

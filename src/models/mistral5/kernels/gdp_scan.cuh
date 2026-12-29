@@ -73,6 +73,7 @@ __global__ void __launch_bounds__(Warps * 32)
 gdp_scan_kernel(const float* __restrict__ conv, const float* __restrict__ ab, int64_t ld_ab, const float* state,
                 float* state_out, int rows, int heads, float* __restrict__ out) {
     bk::pdl_wait();
+    bk::pdl_launch_dependents();
     scan_rows<N, Warps>(conv, ab, ld_ab, state, state_out, rows, heads, out);
 }
 
@@ -92,6 +93,7 @@ template <int N>
 __global__ void __launch_bounds__(kScanWarps * 32) gdp_scan_segs_kernel(int64_t ld_ab, int heads, float* __restrict__ out,
                                                                         const GdpSeg* __restrict__ segs, GdpOff off) {
     bk::pdl_wait();
+    bk::pdl_launch_dependents();
     const GdpSeg sg = segs[blockIdx.y];
     scan_rows<N>(sg.rec_conv + off.rec, sg.rec_ab + off.ab, ld_ab, sg.state + off.state, sg.state_win + off.state, sg.rows,
                  heads, out + (size_t) sg.row0 * heads * kGdpV);

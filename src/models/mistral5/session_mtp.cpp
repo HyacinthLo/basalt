@@ -128,6 +128,7 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
             {
                 const bk::PdlScope pdl(true, true);
                 decode_own(w, mt.moe, rows, ids);
+                moe_finish(w, mt.moe, rows, false, w.routed);
             }
             std::swap(stream_, side_);
             cudaEventRecord(join_ev_, side_);
@@ -135,12 +136,24 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
         bk::rms_norm_rows(b.dr.x, mt.attn_norm, rows, E, eps, w.xa, stream_);
         sdsa(w, mt.sdsa, mtp_cache_, w.xa, rows, pos, keys, w.upd, false, kMtpState);
         bk::add_rms_norm(b.dr.x, w.upd, nullptr, mt.ffn_norm, rows, E, eps, b.dr.res, w.xf, stream_);
+        if (!fork && !mt.moe.norm) {
+            // Post-attention MTP routes on w.xf beside the shared expert (disjoint decode Work buffers).
+            cudaEventRecord(fork_ev_, stream_);
+            cudaStreamWaitEvent(side_, fork_ev_, 0);
+            std::swap(stream_, side_);
+            {
+                const bk::PdlScope pdl(true, true);
+                moe(w, mt.moe, w.xf, rows, false, w.routed);
+            }
+            std::swap(stream_, side_);
+            cudaEventRecord(join_ev_, side_);
+        }
         window_mlp(w, mt.moe.sh_up, mt.moe.sh_down, rows);
-        if (fork) {
+        if (fork || !mt.moe.norm) {
             cudaStreamWaitEvent(stream_, join_ev_, 0);
-            moe_finish(w, mt.moe, rows, false, w.routed);
+            bk::pdl_state().plain = 1;
         } else {
-            moe(w, mt.moe, mt.moe.norm ? w.xr : w.xf, rows, false, w.routed);
+            moe(w, mt.moe, w.xr, rows, false, w.routed);
         }
         bk::add_rms_norm(w.routed, w.upd, b.dr.res, mt.norm, rows, E, eps, nullptr, w.hn, stream_);
         const Mx8& head = m_.draft_head();
@@ -284,7 +297,10 @@ void Session::draft_chain(int n, int64_t keys) {
             cudaEventRecord(fork_ev_, stream_);
             cudaStreamWaitEvent(side_, fork_ev_, 0);
             std::swap(stream_, side_);
-            moe_start(w, mt.moe, w.xr, 1, ring);   // wait for RAM experts only on the first draft step
+            {
+                const bk::PdlScope pdl(true, true);
+                moe(w, mt.moe, w.xr, 1, ring, w.routed);   // wait for RAM experts only on the first draft step
+            }
             std::swap(stream_, side_);
             cudaEventRecord(join_ev_, side_);
             bk::rms_norm_rows(ds_.x, mt.attn_norm, 1, E, eps, w.xa, stream_);
@@ -293,20 +309,23 @@ void Session::draft_chain(int n, int64_t keys) {
             window_mlp(w, mt.moe.sh_up, mt.moe.sh_down, 1);
         } else {
             // a block without its own MoE norm routes after its mixer: the routed experts read the shared expert's input,
-            // on the side stream beside the shared expert
+            // on the side stream beside the shared expert (disjoint decode Work buffers)
             bk::rms_norm_rows(ds_.x, mt.attn_norm, 1, E, eps, w.xa, stream_);
             sdsa(w, mt.sdsa, mtp_cache_, w.xa, 1, pos, keys, w.upd);
             bk::add_rms_norm(ds_.x, w.upd, nullptr, mt.ffn_norm, 1, E, eps, ds_.res, w.xf, stream_);
             cudaEventRecord(fork_ev_, stream_);
             cudaStreamWaitEvent(side_, fork_ev_, 0);
             std::swap(stream_, side_);
-            moe_start(w, mt.moe, w.xf, 1, ring);
+            {
+                const bk::PdlScope pdl(true, true);
+                moe(w, mt.moe, w.xf, 1, ring, w.routed);
+            }
             std::swap(stream_, side_);
             cudaEventRecord(join_ev_, side_);
             window_mlp(w, mt.moe.sh_up, mt.moe.sh_down, 1);
         }
         cudaStreamWaitEvent(stream_, join_ev_, 0);
-        moe_finish(w, mt.moe, 1, ring, w.routed);
+        bk::pdl_state().plain = 1;
         bk::add_rms_norm(w.routed, w.upd, ds_.res, mt.norm, 1, E, eps, nullptr, w.hn, stream_);
         // the draft head through its 2-bit copy: the pick (its token through the draft map), its probability with the
         // map (as sample_greedy_top_prob leaves it), else its log probability (as row_logprobs)
