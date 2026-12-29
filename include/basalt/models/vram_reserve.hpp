@@ -70,7 +70,7 @@ inline constexpr VramReserveDefault kMistral5Reserve = {
     "mistral5", 512, 512,
     "the room the expert tier never grows into: the kernels loaded at their first launch, the prompt products' pools and "
     "the graphs",
-    "512 MiB on Mistral 5 Nano"};
+    "512 MiB on Mistral 5"};
 
 inline constexpr VramReserveDefault kQwen35Reserve = {
     "qwen35", 0, 0, "nothing: the model's plan counts what it allocates", ""};
