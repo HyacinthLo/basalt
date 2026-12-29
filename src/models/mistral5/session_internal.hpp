@@ -18,6 +18,7 @@
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/adapter/apply.hpp"
+#include "basalt/platform/clock.hpp"
 #include "models/mistral5/draft_batch_collect.hpp"
 #include "models/mistral5/model.hpp"
 #include "models/mistral5/places.hpp"
@@ -226,6 +227,7 @@ public:
     int64_t prompt_fold_read_limit() const override { return chunk_from(); }
     bool prompt_fold_headless() const override { return true; }
     void between_requests() override;
+    void end_serving() override;
     void end_prompt() override;
     bool document_checkpoints() const override { return !m_.tp2() && m_.slots() == 1; }
     bool copy_drafts() const override { return true; }
@@ -557,11 +559,14 @@ private:
     int history_len_ = 0;
     kernels::SamplerParams sampling_;
     int head_rows_ = 0;
+    void save_profile(const char* why);
     PromptPath* prompt_ = nullptr;
     std::vector<Seg> segs_;                  // the leader's, while a batch window is staged and run
     bool any_head_ = false;
     int scan_fork_ = -1;
     bool join_pending_ = false;
+    std::chrono::steady_clock::time_point profile_saved_at_ = std::chrono::steady_clock::now();
+    int64_t saved_lookups_ = 0;
 };
 
 }  // namespace basalt::models::mistral5

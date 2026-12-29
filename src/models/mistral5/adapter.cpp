@@ -97,6 +97,10 @@ public:
             basalt::log::error("basalt mistral5", "--mmap-experts is not supported with --gpu-mode tensor");
             return 2;
         }
+        if (!o.expert_profile_save.empty() && o.gpu_mode == "tensor") {
+            basalt::log::error("basalt mistral5", "--expert-profile-save is not supported with --gpu-mode tensor");
+            return 2;
+        }
         if (o.kv_host_vmm && (o.gpu_mode == "tensor" || o.gpu_mode == "peer")) {
             basalt::log::error("basalt mistral5", "--kv-resident host is not supported with --gpu-mode %s", o.gpu_mode.c_str());
             return 2;

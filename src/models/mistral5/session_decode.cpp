@@ -3,22 +3,67 @@
 #include "models/mistral5/session_internal.hpp"
 
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/expert_cache.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/profile_learning.hpp"
 #include "basalt/core/tier_reports.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/mx_vhead.hpp"
+#include "basalt/log.hpp"
 #include "models/mistral5/experts.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <utility>
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
 
 void Session::between_requests() {
     if (!m_.tp2() && m_.experts()) m_.experts()->new_request();
+    const auto& opt = m_.flags();
+    if (!m_.tp2() &&
+        core::profile_save_due(!opt.expert_profile_save.empty(), opt.expert_profile_save_min,
+                               profile_saved_at_, std::chrono::steady_clock::now()))
+        save_profile("periodic");
+}
+
+void Session::end_serving() {
+    if (!m_.tp2() && !m_.flags().expert_profile_save.empty()) save_profile("exit");
+}
+
+void Session::save_profile(const char* why) {
+    // All slots share the model's tier. The serving loop calls only slot zero once the last request finishes.
+    core::ExpertTier* const t = m_.tier();
+    TierExperts* const ex = m_.experts();
+    if (!t || !ex || !ex->off_card()) return;
+    std::string lerr;
+    if (!ex->flush_learn(lerr)) {
+        basalt::log::warn("basalt serve", "the expert profile was not saved: %s", lerr.c_str());
+        return;
+    }
+    const int64_t lookups = t->lookups() + t->offloaded();
+    if (lookups == saved_lookups_) return;
+    profile_saved_at_ = std::chrono::steady_clock::now();
+    std::vector<std::pair<int32_t, int32_t>> pairs;
+    t->append_profile(pairs);
+    const int total_layers = g_.n_moe + (g_.mtp_layers > 0 ? 1 : 0);
+    if (g_.mtp_layers > 0 && (int) m_.pack().experts.size() == g_.n_moe &&
+        pairs.size() == (size_t) g_.n_moe * g_.n_expert) {
+        for (int e = 0; e < g_.n_expert; ++e) pairs.emplace_back(g_.n_moe, e);
+    }
+    const auto& path = m_.flags().expert_profile_save;
+    std::string err;
+    if (pairs.size() != (size_t) total_layers * g_.n_expert) {
+        basalt::log::warn("basalt serve", "the expert profile was not saved: incomplete layer coverage");
+    } else if (core::write_expert_profile(path, m_.flags().paths.front(), total_layers, g_.n_expert, pairs, err)) {
+        saved_lookups_ = lookups;
+        basalt::log::info("basalt serve", "expert profile saved to %s (%s)", path.c_str(), why);
+    } else {
+        basalt::log::warn("basalt serve", "the expert profile was not saved: %s", err.c_str());
+    }
 }
 
 void Session::end_prompt() {

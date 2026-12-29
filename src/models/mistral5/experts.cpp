@@ -700,6 +700,16 @@ bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err, bool drain
     return true;
 }
 
+bool TierExperts::flush_learn(std::string& err) {
+    Impl& p = *impl_;
+    if (failed(err)) return false;
+    if (!p.learn(err, /*wait_merge=*/false)) {
+        p.fail(err);
+        return false;
+    }
+    return true;
+}
+
 void TierExperts::set_parked(bool parked) {
     if (!impl_->off) return;
     impl_->nap.set_parked(parked);
