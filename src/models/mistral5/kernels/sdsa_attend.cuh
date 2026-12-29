@@ -157,20 +157,21 @@ __device__ __forceinline__ void store_raw_tile(const RawTile<F>& r, AttnSmem<MAX
 }
 
 // Warps 0-3 take dims 0-127 (scale group 0), 4-7 dims 128-255; K and V global gathers overlap with PV and QK^T MMAs.
-// WHOLE_ROW == false: chunk c of row r0 + blockIdx.y into parts/outs; WHOLE_ROW == true: all keys of row r0 + blockIdx.x
-// normalised directly into out. TILED: a block attends one tile of MAX_H of the row's heads (blockIdx.y of a whole row,
-// blockIdx.z of a chunk); else all of them (at most MAX_H).
+// WHOLE_ROW == false: chunk c of row r0 + rs into parts/outs; WHOLE_ROW == true: all keys of row r0 + rs normalised
+// directly into out. TILED: blockIdx.x is the tile of MAX_H heads so sibling tiles share L2 KV rows (chunked:
+// (tile, chunk, row); whole-row: (tile, row)); else all heads fit in one block (chunked: (chunk, row); whole-row: (row)).
 template <KvFmt F, bool WHOLE_ROW, int MAX_H = kSdsaHeadTile, bool TILED = false>
 __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos,
                                   const int32_t* __restrict__ sel, int heads, int top_k, float scale,
                                   const uint8_t* __restrict__ cache, size_t rb, int chunks, Part* __restrict__ parts,
                                   float* __restrict__ outs, float* __restrict__ out, int r0, AttnSmem<MAX_H>& sm) {
     static_assert(MAX_H == 8 || MAX_H == kSdsaHeadTile, "MAX_H must be 8 or kSdsaHeadTile");
-    const int rs = WHOLE_ROW ? (int) blockIdx.x : (int) blockIdx.y;
+    const int rs = WHOLE_ROW ? (TILED ? (int) blockIdx.y : (int) blockIdx.x)
+                             : (TILED ? (int) blockIdx.z : (int) blockIdx.y);
     const int r = r0 + rs;
-    const int c = WHOLE_ROW ? 0 : (int) blockIdx.x;
-    const int h0 = TILED ? (WHOLE_ROW ? (int) blockIdx.y : (int) blockIdx.z) * MAX_H : 0;   // the tile's first head
-    const int hn = TILED ? min(MAX_H, heads - h0) : heads;                                // and its heads
+    const int c = WHOLE_ROW ? 0 : (TILED ? (int) blockIdx.y : (int) blockIdx.x);
+    const int h0 = TILED ? (int) blockIdx.x * MAX_H : 0;   // the tile's first head
+    const int hn = TILED ? min(MAX_H, heads - h0) : heads; // and its heads
     const int32_t n = pos[r] + 1;
     const int32_t nk = n > top_k ? top_k : n;
     const int32_t k0 = WHOLE_ROW ? 0 : c * kAttnChunk;

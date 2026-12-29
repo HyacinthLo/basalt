@@ -207,12 +207,13 @@ __device__ __forceinline__ void tc_issue_part(uint8_t (*dst)[kTcD], float (*sc)[
     tc_cp_async_commit();
 }
 
-// TILED: the block attends one tile of MAX_H of the row's `heads` (blockIdx.y), their queries at qr; else all of them.
+// TILED: the block attends one tile of MAX_H of the row's `heads` (blockIdx.x) for row r0 + blockIdx.y so sibling tiles
+// share L2 KV rows; else all heads fit in one block (row r0 + blockIdx.x).
 template <KvFmt F, int MAX_H, bool ALIGNED16, bool TILED = false>
 __device__ void attend_rows_tc_impl(const float* __restrict__ qr, int heads, float scale,
                                     const uint8_t* __restrict__ cache, size_t rb, const int32_t* __restrict__ sel_r,
                                     int32_t nk, float* __restrict__ out, int r, AttnTcSmem<MAX_H>& sm, bool use_sel) {
-    const int hn = TILED ? min(MAX_H, heads - (int) blockIdx.y * MAX_H) : heads;   // the heads this block attends
+    const int hn = TILED ? min(MAX_H, heads - (int) blockIdx.x * MAX_H) : heads;   // the heads this block attends
     const int tid = (int) threadIdx.x;
     const int warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
     const int grp = warp >> 2, wq = warp & 3;
@@ -466,7 +467,7 @@ __device__ void attend_rows_tc_impl(const float* __restrict__ qr, int heads, flo
         }
     }
 
-    float* out_r = out + ((size_t) r * heads + (TILED ? (size_t) blockIdx.y * MAX_H : 0)) * kTcD;
+    float* out_r = out + ((size_t) r * heads + (TILED ? (size_t) blockIdx.x * MAX_H : 0)) * kTcD;
     const float inv_l0 = 1.0f / sm.l[g];
     const float inv_l1 = (MAX_H > 8 && g + 8 < hn) ? (1.0f / sm.l[g + 8]) : 0.f;
 #pragma unroll
@@ -488,11 +489,11 @@ __device__ void attend_rows_tc_stage(const float* __restrict__ q, int64_t ld_q, 
                                      const int32_t* __restrict__ sel, int heads, int top_k, float scale,
                                      const uint8_t* __restrict__ cache, size_t rb, float* __restrict__ out, int r0,
                                      AttnTcSmem<MAX_H>& sm) {
-    const int r = r0 + (int) blockIdx.x;
+    const int r = r0 + (int) (TILED ? blockIdx.y : blockIdx.x);
     const int32_t n = pos[r] + 1;
     const int32_t nk = n > top_k ? top_k : n;
     if (nk <= 0) return;
-    const float* qr = q + (size_t) r * ld_q + (TILED ? (size_t) blockIdx.y * MAX_H * kTcD : 0);
+    const float* qr = q + (size_t) r * ld_q + (TILED ? (size_t) blockIdx.x * MAX_H * kTcD : 0);
     const int32_t* sel_r = sel + (size_t) r * top_k;
     attend_rows_tc_impl<F, MAX_H, ALIGNED16, TILED>(qr, heads, scale, cache, rb, sel_r, nk, out, r, sm, n > top_k);
 }
@@ -689,7 +690,7 @@ __global__ void __launch_bounds__(kTcThreads, 3) attend_rows_tc_kernel(
     const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos, const int32_t* __restrict__ sel,
     int heads, int top_k, float scale, const uint8_t* __restrict__ cache, int64_t cs, float* __restrict__ out, int r0) {
     extern __shared__ __align__(16) uint8_t dyn_smem[];
-    const int32_t n = pos[r0 + (int) blockIdx.x] + 1;
+    const int32_t n = pos[r0 + (int) (TILED ? blockIdx.y : blockIdx.x)] + 1;
     const int32_t nk = n > top_k ? top_k : n;
     if constexpr (F == KvFmt::Int8
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
@@ -725,13 +726,12 @@ inline void optin_tc_smem(K kernel) {
         basalt::throw_runtime("mistral5 sdsa_attend_rows: smem opt-in failed");
 }
 
-// TILED: a block a row and tile of MAX_H heads.
+// TILED: blockIdx.x is the head tile and blockIdx.y the row (chunked to fit gridDim.y <= 65535) so sibling tiles share L2 KV rows.
 template <KvFmt F, int MAX_H, bool TILED = false>
 inline void launch_attend_rows_tc_only(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows,
                                        int heads, int top_k, float scale, const uint8_t* kv, int64_t cs, float* out,
                                        cudaStream_t st) {
     const bool a16 = ((((uintptr_t) kv) | (size_t) cs) & 15u) == 0u;
-    const dim3 grid((unsigned) rows, TILED ? (unsigned) ((heads + MAX_H - 1) / MAX_H) : 1u);
     if constexpr (MAX_H == 8 && !TILED) {
         if (a16 && heads == 8) {
             static std::atomic<int> s[64];
@@ -748,6 +748,8 @@ inline void launch_attend_rows_tc_only(const float* q, int64_t ld_q, const int32
             return;
         }
     }
+    constexpr int kMaxGridY = 65535;
+    const unsigned tiles = TILED ? (unsigned) ((heads + MAX_H - 1) / MAX_H) : 1u;
     if (a16) {
         static std::atomic<int> s[64];
         int dev = 0;
@@ -756,8 +758,12 @@ inline void launch_attend_rows_tc_only(const float* q, int64_t ld_q, const int32
                 attend_rows_tc_kernel<F, MAX_H, true, false, TILED>);
             s[dev].store(1, std::memory_order_release);
         }
-        attend_rows_tc_kernel<F, MAX_H, true, false, TILED><<<grid, kTcThreads, sizeof(AttnTcSmem<MAX_H>), st>>>(
-            q, ld_q, pos, sel, heads, top_k, scale, kv, cs, out, 0);
+        for (int r0 = 0; r0 < rows; r0 += TILED ? kMaxGridY : rows) {
+            const int n = TILED ? (rows - r0 < kMaxGridY ? rows - r0 : kMaxGridY) : rows;
+            const dim3 grid = TILED ? dim3(tiles, (unsigned) n) : dim3((unsigned) n, 1u);
+            attend_rows_tc_kernel<F, MAX_H, true, false, TILED><<<grid, kTcThreads, sizeof(AttnTcSmem<MAX_H>), st>>>(
+                q, ld_q, pos, sel, heads, top_k, scale, kv, cs, out, r0);
+        }
     } else {
         static std::atomic<int> s[64];
         int dev = 0;
@@ -766,8 +772,12 @@ inline void launch_attend_rows_tc_only(const float* q, int64_t ld_q, const int32
                 attend_rows_tc_kernel<F, MAX_H, false, false, TILED>);
             s[dev].store(1, std::memory_order_release);
         }
-        attend_rows_tc_kernel<F, MAX_H, false, false, TILED><<<grid, kTcThreads, sizeof(AttnTcSmem<MAX_H>), st>>>(
-            q, ld_q, pos, sel, heads, top_k, scale, kv, cs, out, 0);
+        for (int r0 = 0; r0 < rows; r0 += TILED ? kMaxGridY : rows) {
+            const int n = TILED ? (rows - r0 < kMaxGridY ? rows - r0 : kMaxGridY) : rows;
+            const dim3 grid = TILED ? dim3(tiles, (unsigned) n) : dim3((unsigned) n, 1u);
+            attend_rows_tc_kernel<F, MAX_H, false, false, TILED><<<grid, kTcThreads, sizeof(AttnTcSmem<MAX_H>), st>>>(
+                q, ld_q, pos, sel, heads, top_k, scale, kv, cs, out, r0);
+        }
     }
 }
 

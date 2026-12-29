@@ -330,7 +330,7 @@ __global__ void __launch_bounds__(kAttnThreads, 2) attend_kernel(
     const uint8_t* const* __restrict__ row_cache, int64_t cs, int chunks, Part* __restrict__ parts,
     float* __restrict__ outs, int r0) {
     bk::pdl_wait();
-    const uint8_t* __restrict__ cache = row_cache ? row_cache[r0 + blockIdx.y] : cache0;
+    const uint8_t* __restrict__ cache = row_cache ? row_cache[r0 + (TILED ? blockIdx.z : blockIdx.y)] : cache0;
     attend_tiles_stage<F, false, MAX_H, TILED>(q, ld_q, pos, sel, heads, top_k, scale, cache, (size_t) cs, chunks, parts,
                                                outs, nullptr, r0);
 }
@@ -349,7 +349,7 @@ template <KvFmt F, int MAX_H = kSdsaHeadTile, bool TILED = false>
 __global__ void __launch_bounds__(kAttnThreads, 2) attend_rows_small_kernel(
     const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos, const int32_t* __restrict__ sel,
     int heads, int top_k, float scale, const uint8_t* __restrict__ cache, int64_t cs, float* __restrict__ out, int r0) {
-    const int r = r0 + (int) blockIdx.x;
+    const int r = r0 + (int) (TILED ? blockIdx.y : blockIdx.x);
     const int32_t n = pos[r] + 1;
     const int32_t nk = n > top_k ? top_k : n;
     constexpr bool kCanTc = (F == KvFmt::Int8)
@@ -369,9 +369,14 @@ void launch_attend_rows_tc(const float* q, int64_t ld_q, const int32_t* pos, con
                            int top_k, float scale, const uint8_t* kv, int64_t cs, float* out, cudaStream_t st) {
     static_assert(kAttnChunk == 64, "sdsa_attend_tc threshold must match kAttnChunk");
     launch_attend_rows_tc_only<F, MAX_H, TILED>(q, ld_q, pos, sel, rows, heads, top_k, scale, kv, cs, out, st);
-    const dim3 grid((unsigned) rows, TILED ? (unsigned) head_tiles(heads, MAX_H) : 1u);
-    attend_rows_small_kernel<F, MAX_H, TILED><<<grid, kAttnThreads, 0, st>>>(q, ld_q, pos, sel, heads, top_k, scale, kv, cs,
-                                                                          out, 0);
+    constexpr int kMaxGridY = 65535;
+    const unsigned tiles = TILED ? (unsigned) head_tiles(heads, MAX_H) : 1u;
+    for (int r0 = 0; r0 < rows; r0 += TILED ? kMaxGridY : rows) {
+        const int n = TILED ? std::min(kMaxGridY, rows - r0) : rows;
+        const dim3 grid = TILED ? dim3(tiles, (unsigned) n) : dim3((unsigned) n, 1u);
+        attend_rows_small_kernel<F, MAX_H, TILED><<<grid, kAttnThreads, 0, st>>>(q, ld_q, pos, sel, heads, top_k, scale,
+                                                                                 kv, cs, out, r0);
+    }
 }
 
 template <bool Q8, bool TILED = false>
@@ -455,7 +460,8 @@ void launch_sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const 
     const int64_t cs = kv_stride(c);
     for (int r0 = 0; r0 < rows; r0 += slice) {
         const int n = std::min(slice, rows - r0);
-        const dim3 agrid((unsigned) chunks, (unsigned) n, tiled ? (unsigned) head_tiles(heads, kSdsaHeadTile) : 1u);
+        const dim3 agrid = tiled ? dim3((unsigned) head_tiles(heads, kSdsaHeadTile), (unsigned) chunks, (unsigned) n)
+                                 : dim3((unsigned) chunks, (unsigned) n, 1u);
         const auto attend = [&](auto kernel) {
             bk::launch_pdl(kernel, agrid, dim3(kAttnThreads), 0, st, q, ld_q, pos, sel, heads, top_k, scale, c.kv, row_kv, cs,
                            chunks, parts, outs, r0);
@@ -692,11 +698,16 @@ void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const in
             if (h8)
                 attend_rows_kernel<KvFmt::Bf16, 8><<<(unsigned) rows, kAttnThreads, 0, st>>>(q, ld_q, pos, sel, heads,
                                                                                              top_k, scale, c.kv, cs, out, 0);
-            else if (tiled)
-                attend_rows_kernel<KvFmt::Bf16, kSdsaHeadTile, true>
-                    <<<dim3((unsigned) rows, (unsigned) head_tiles(heads, kSdsaHeadTile)), kAttnThreads, 0, st>>>(
-                        q, ld_q, pos, sel, heads, top_k, scale, c.kv, cs, out, 0);
-            else
+            else if (tiled) {
+                constexpr int kMaxGridY = 65535;
+                const unsigned tiles = (unsigned) head_tiles(heads, kSdsaHeadTile);
+                for (int r0 = 0; r0 < rows; r0 += kMaxGridY) {
+                    const int n = std::min(kMaxGridY, rows - r0);
+                    attend_rows_kernel<KvFmt::Bf16, kSdsaHeadTile, true>
+                        <<<dim3(tiles, (unsigned) n), kAttnThreads, 0, st>>>(q, ld_q, pos, sel, heads, top_k, scale,
+                                                                              c.kv, cs, out, r0);
+                }
+            } else
                 attend_rows_kernel<KvFmt::Bf16, kSdsaHeadTile><<<(unsigned) rows, kAttnThreads, 0, st>>>(
                     q, ld_q, pos, sel, heads, top_k, scale, c.kv, cs, out, 0);
             break;

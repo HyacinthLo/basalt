@@ -610,16 +610,16 @@ void test_attend_stress(cudaStream_t st) {
             v_in[(size_t) k * kSdsaHeadDim + d] = nd(rng) * vs * (d == 201 ? 6.f : 1.f);
         }
     }
-    std::vector<float> q_in((size_t) kRows * 16 * kSdsaHeadDim, 0.f);
-    for (int r = 0; r < kRows; ++r) for (int h = 0; h < 16; ++h)
-        if (!(r == 2 && h == 3)) for (int d = 0; d < kSdsaHeadDim; ++d)
-            q_in[((size_t) r * 16 + h) * kSdsaHeadDim + d] = (r == 5 ? 0.001f : (r == 6 ? 3.f : 1.f)) * nd(rng);
+    std::vector<float> q_in((size_t) kRows * 32 * kSdsaHeadDim, 0.f);
+    for (int r = 0; r < kRows; ++r) for (int h = 0; h < 32; ++h)
+        if (!(r == 2 && (h == 3 || h == 19))) for (int d = 0; d < kSdsaHeadDim; ++d)
+            q_in[((size_t) r * 32 + h) * kSdsaHeadDim + d] = (r == 5 ? 0.001f : (r == 6 ? 3.f : 1.f)) * nd(rng);
     std::vector<int32_t> all_pos((size_t) n_keys), qpos = {127, 256, 2047, 4095, 65, 3000, 1024, 2048}, sel_h((size_t) kRows * kTop);
     std::iota(all_pos.begin(), all_pos.end(), 0);
     for (int r = 0; r < kRows; ++r) for (int i = 0; i < kTop; ++i) sel_h[(size_t) r * kTop + i] = (int32_t) ((i * 2 + r) % (qpos[(size_t) r] + 1));
-    float *dk = dev(k_in), *dv = dev(v_in), *dq = dev(q_in), *dout = zeros<float>((size_t) kRows * 16 * kSdsaHeadDim);
-    float *dbf = zeros<float>((size_t) kRows * 16 * kSdsaHeadDim);
-    void* scr = zeros<uint8_t>(attn_scratch_bytes(kRows, 16, kTop, n_keys));
+    float *dk = dev(k_in), *dv = dev(v_in), *dq = dev(q_in), *dout = zeros<float>((size_t) kRows * 32 * kSdsaHeadDim);
+    float *dbf = zeros<float>((size_t) kRows * 32 * kSdsaHeadDim);
+    void* scr = zeros<uint8_t>(attn_scratch_bytes(kRows, 32, kTop, n_keys));
     int32_t *d_all = dev(all_pos), *d_qpos = dev(qpos), *d_sel = dev(sel_h);
     for (KvFmt fmt : {KvFmt::Int8, KvFmt::Fp8}) {
         SdsaCache c{}; c.fmt = fmt; c.kv = zeros<uint8_t>((size_t) n_keys * kv_row_bytes(fmt));
@@ -632,7 +632,7 @@ void test_attend_stress(cudaStream_t st) {
             for (int d = 0; d < kSdsaHeadDim; ++d)
                 out_v[d] = (fmt == KvFmt::Fp8 ? (double) host_e4m3(row[part * kSdsaHeadDim + d]) : (double) (int8_t) row[part * kSdsaHeadDim + d]) * (double) sc[part * 2 + (d >= 128)];
         };
-        for (int H : {8, 16}) {
+        for (int H : {8, 16, 32}) {
             sdsa_attend_rows(dq, (int64_t) H * kSdsaHeadDim, d_qpos, d_sel, kRows, H, kTop, scale, c, dout, st);
             sdsa_attend(dq, (int64_t) H * kSdsaHeadDim, d_qpos, d_sel, kRows, H, kTop, scale, c, n_keys, scr, dbf, st);
             ck(cudaStreamSynchronize(st), "stress rows");
