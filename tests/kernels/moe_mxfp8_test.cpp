@@ -373,7 +373,7 @@ std::vector<uint8_t> to_colmajor(const uint8_t* rm, int64_t rows, int64_t cols) 
 // squared-ReLU planes.
 int colmajor_section() {
     struct Shape { int64_t R, C; };
-    const int lens[] = {1, 2, 17, 48, 95, 96, 97, 143, 191, 256, 320, 384};
+    const int lens[] = {1, 2, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 79, 80, 81, 95, 96, 97, 143, 191, 256, 320, 384};
     constexpr int kLens = (int) (sizeof(lens) / sizeof(lens[0]));
     int bad = 0, runs = 0;
     for (const Shape sh : {Shape{768, 4096}, Shape{128, 256}, Shape{256, 512}}) {

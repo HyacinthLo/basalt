@@ -291,19 +291,24 @@ __device__ __forceinline__ void cm_store(const CmRegs& r, uint8_t* bs) {
     }
 }
 
+template <bool W4, int Tile>
+__device__ __forceinline__ int tile_m0(int warp_m, int mt) {
+    // W4 interleaves 16-token slices cyclically across the two token warps (warp_m=0: 0,32,64; warp_m=1: 16,48,80),
+    // balancing partial tail blocks across both warps whenever cnt - first > 16.
+    return W4 ? (mt * 32 + warp_m * 16) : (warp_m * Tile + mt * 16);
+}
+
 template <bool GATHER, bool SWIGLU, bool W4, bool CM = false, bool Sectors = false>
-__device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, const int32_t* tok_s, int ntiles,
+__device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, const int32_t* tok_s, int n_rows,
                                            int brow0, int cnt, int first, const uint8_t* a_codes,
                                            const uint8_t* a_scales, int w_cols, const uint8_t* w_src,
                                            size_t row_bytes, int rb, int half, int64_t w_rows_all) {
-    constexpr int Tile = W4 ? kTileTokensW4 : kTileTokens;
     constexpr int ACodeBytes = W4 ? kACodeBytes4 : kACodeBytes;
     constexpr int AStage = W4 ? kAStage4 : kAStage;
     constexpr int NS = W4 ? kNS4 : kNS;
     constexpr int BStage = W4 ? kB4Stage : kBStage;
     uint8_t* as = smem + stage * AStage;
     uint8_t* bs = smem + NS * AStage + stage * BStage;
-    const int n_rows = ntiles * Tile;
     static_assert((W4 ? kBT4 : kBT) * 8 % kThreads == 0);
 #pragma unroll
     for (int j = 0; j < (W4 ? kBT4 : kBT) * 8 / kThreads; ++j) {
@@ -357,7 +362,11 @@ __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, con
     // Both ends of the whole matrix are aligned, so all segments stay inside it.
     constexpr int stride = W4 ? kB4RowStride : kBRowStride;
     constexpr int copies = stride / 16;
-    for (int i = threadIdx.x; i < kBR * copies; i += kThreads) {
+    constexpr int total = kBR * copies;
+#pragma unroll
+    for (int j = 0; j < (total + kThreads - 1) / kThreads; ++j) {
+        const int i = (int) threadIdx.x + j * kThreads;
+        if (i >= total) break;
         const int row = i / copies, part = i - row * copies;
         const uint8_t* src = w_src + (size_t) b_row<SWIGLU>(rb, row, half) * row_bytes +
                              (size_t) kt * (W4 ? kB4Row : kBlockBytes);
@@ -400,20 +409,21 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
     const int first = tp * BT;
     if (first >= cnt) return;
     const int ntiles = min(BlockTiles, (cnt - first + Tile - 1) / Tile);
+    const int n_rows = W4 ? min(BT, ((cnt - first + 15) & ~15)) : (ntiles * Tile);
     const int nkt = a.w_cols / kBK;
     const size_t row_bytes = (size_t) nkt * (W4 ? kB4Row : kBlockBytes);
     const uint8_t* w_src = (a.blobs ? (const uint8_t*) a.blobs[j] : a.base + (size_t) j * a.stride) + a.w_off;
     const int brow0 = a.bounds[j] + first;
 
     if constexpr (GATHER) {
-        if ((int) threadIdx.x < ntiles * Tile)
+        if ((int) threadIdx.x < n_rows)
             tok_s[threadIdx.x] = a.ids[brow0 + (first + (int) threadIdx.x < cnt ? (int) threadIdx.x : 0)];
         __syncthreads();
     }
 
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int warp_m = warp >> 2, warp_n = warp & 3;   // 2 token tiles x 4 row quarters
-    const bool live = warp_m < ntiles;
+    const bool live = W4 ? (first + warp_m * 16 < cnt) : (warp_m < ntiles);
     const int group = lane >> 2, tig = lane & 3;
     const int a_row = (lane & 7) + (((lane >> 3) & 1) << 3);
     const int a_col = ((lane >> 4) & 1) * 16;
@@ -424,7 +434,7 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt) {
         mt_live[mt] = true;
-        if constexpr (W4) mt_live[mt] = first + warp_m * Tile + mt * 16 < cnt;
+        if constexpr (W4) mt_live[mt] = first + tile_m0<W4, Tile>(warp_m, mt) < cnt;
     }
     unsigned b_base_mod16[4];
 #pragma unroll
@@ -440,7 +450,7 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
 #pragma unroll
     for (int s0 = 0; s0 < NS - 1; ++s0) {
         if (s0 < nkt)
-            load_stage<GATHER, SWIGLU, W4, CM, Sectors>(s0, s0, smem, tok_s, ntiles, brow0, cnt, first,
+            load_stage<GATHER, SWIGLU, W4, CM, Sectors>(s0, s0, smem, tok_s, n_rows, brow0, cnt, first,
                                                         a.a_codes, a.a_scales, a.w_cols, w_src, row_bytes, rb, a.half,
                                                         w_rows_all);
         cp_commit();
@@ -458,7 +468,7 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
         cp_wait<0>();
         __syncthreads();
         if (kt + 1 < nkt) {
-            load_stage<GATHER, SWIGLU, W4, CM, Sectors>((kt + 1) % NS, kt + 1, smem, tok_s, ntiles, brow0, cnt, first,
+            load_stage<GATHER, SWIGLU, W4, CM, Sectors>((kt + 1) % NS, kt + 1, smem, tok_s, n_rows, brow0, cnt, first,
                                                         a.a_codes, a.a_scales, a.w_cols, w_src, row_bytes, rb, a.half,
                                                         w_rows_all);
             cp_commit();
@@ -474,80 +484,97 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
             auto compute = [&]<int LiveMT>() {
                 unsigned sfa[LiveMT];
 #pragma unroll
-                for (int mt = 0; mt < LiveMT; ++mt) sfa[mt] = asc[warp_m * Tile + mt * 16 + sfa_row];
+                for (int mt = 0; mt < LiveMT; ++mt) sfa[mt] = asc[tile_m0<W4, Tile>(warp_m, mt) + sfa_row];
 
-                unsigned sfb[4], sfb_mask[4];
-                const uint8_t* bp[4];
+                unsigned sfb[4];
+                [[maybe_unused]] unsigned sfb_mask[4], ok16 = 0u, ok_lane = 0u;
+                int bp_off[4];
 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
                     const int sr = b_tile_row<SWIGLU>(warp_n, r) + group;
                     const int pad = (CM || Sectors) ? 0 : (int) ((b_base_mod16[r] + kt * (W4 ? kB4Row : kBlockBytes)) & 15u);
-                    [[maybe_unused]] const uint8_t* p = bs + sr * (W4 ? kB4RowStride : kBRowStride) + pad;
-                    if constexpr (Sectors) {
-                        const uint8_t* scales = bs + 8192 + warp_n * 128 + (sr & 31);
-                        bp[r] = bs + warp_n * 2048 + 32 * (tig ^ ((warp_n & 1) * 2)) + 4 * group;
-                        const unsigned v = scales[32 * tig];
-                        sfb[r] = v == 255u ? 0u : v;
-                        sfb_mask[r] = v == 255u ? 0u : 0x3C3C3C3Cu;
-                    } else if constexpr (CM) {   // swizzled [4 KS][128 rows][16 B] codes + Sectors-layout scales at bs + 8192
-                        const uint8_t* scales = bs + 8192 + warp_n * 128 + (sr & 31);
-                        bp[r] = bs + cm_row_off(sr, tig);
-                        const unsigned v = scales[32 * tig];
-                        sfb[r] = v == 255u ? 0u : v;
-                        sfb_mask[r] = v == 255u ? 0u : 0x3C3C3C3Cu;
-                    } else if constexpr (W4) {   // one raw block's scale per lane
-                        bp[r] = p;
-                        const unsigned v = p[tig * kB4Block];
-                        sfb[r] = v == 255u ? 0u : v;
-                        sfb_mask[r] = v == 255u ? 0u : 0x3C3C3C3Cu;
+                    [[maybe_unused]] const int row_off = sr * (W4 ? kB4RowStride : kBRowStride) + pad;
+                    if constexpr (W4) {
+                        bp_off[r] = Sectors ? (warp_n * 2048 + 32 * (tig ^ ((warp_n & 1) * 2)) + 4 * group)
+                                  : CM      ? cm_row_off(sr, tig)
+                                            : row_off;
+                        const unsigned v = (Sectors || CM) ? bs[8192 + warp_n * 128 + (sr & 31) + 32 * tig]
+                                                           : bs[row_off + tig * kB4Block];
+                        sfb[r] = v != 255u ? v : 0u;
+                        if (v != 255u) ok_lane |= 1u << r;
                     } else {
-                        bp[r] = p + 4;
-                        const unsigned v = *reinterpret_cast<const uint32_t*>(p);
+                        bp_off[r] = row_off + 4;
+                        const unsigned v = *reinterpret_cast<const uint32_t*>(bs + row_off);
                         const unsigned ok = ~__vcmpeq4(v, 0xffffffffu);
                         sfb[r] = v & ok;
                         sfb_mask[r] = ok;
                     }
                 }
+                if constexpr (W4) {
+                    const int g_base = (int) (threadIdx.x & 28u);
+                    ok16 = __shfl_sync(0xffffffffu, ok_lane, g_base | 0) |
+                           (__shfl_sync(0xffffffffu, ok_lane, g_base | 1) << 4) |
+                           (__shfl_sync(0xffffffffu, ok_lane, g_base | 2) << 8) |
+                           (__shfl_sync(0xffffffffu, ok_lane, g_base | 3) << 12);
+                }
 
                 auto step = [&]<int KS>() {
-                    unsigned af[LiveMT][4];
+                    unsigned af[LiveMT][4], b0[4], b1[4];
 #pragma unroll
                     for (int mt = 0; mt < LiveMT; ++mt)
                         ldsm4(af[mt][0], af[mt][1], af[mt][2], af[mt][3],
-                              smem_addr(as + swa(warp_m * Tile + mt * 16 + a_row, KS * 32 + a_col)));
+                              smem_addr(as + swa(tile_m0<W4, Tile>(warp_m, mt) + a_row, KS * 32 + a_col)));
+                    if constexpr (Sectors) {
+                        const uint32_t* w = reinterpret_cast<const uint32_t*>(bs + bp_off[0] + 512 * KS);
+                        const uint32_t w0 = w[0], w32 = w[32], w64 = w[64], w96 = w[96];
 #pragma unroll
-                    for (int r = 0; r < 4; ++r) {
-                        unsigned b0, b1;
-                        if constexpr (Sectors) {
-                            const uint32_t* w = reinterpret_cast<const uint32_t*>(bp[r] + 512 * KS);
+                        for (int r = 0; r < 4; ++r) {
                             const int perm = r & 1 ? 0x7632 : 0x5410;
-                            const uint32_t x = __byte_perm(w[0], w[32], perm);
-                            const uint32_t y = __byte_perm(w[64], w[96], perm);
                             const unsigned shift = r < 2 ? 0 : 4;
-                            const unsigned mask = __shfl_sync(0xffffffffu, sfb_mask[r], (int) ((threadIdx.x & 28u) | (unsigned) KS));
-                            b0 = ((x >> shift) << 2) & mask;
-                            b1 = ((y >> shift) << 2) & mask;
-                        } else if constexpr (CM) {   // bytes 4t..4t+3 of block KS's pairs, swizzled per KS plane
-                            const uint32_t x = *reinterpret_cast<const uint32_t*>(bp[r] + KS * 2048);
-                            const unsigned mask = __shfl_sync(0xffffffffu, sfb_mask[r], (int) ((threadIdx.x & 28u) | (unsigned) KS));
-                            b0 = (x << 2) & mask;
-                            b1 = (x >> 2) & mask;
-                        } else if constexpr (W4) {   // bytes 4t..4t+3 of block KS's pairs (from a 4-byte-aligned row: funnel two words)
-                            constexpr int kOff = (KS * kB4Block + 1) & 3;
-                            const uint32_t* w = reinterpret_cast<const uint32_t*>(bp[r] + KS * kB4Block + 1 - kOff + 4 * tig);
-                            const uint32_t x = kOff ? __funnelshift_r(w[0], w[1], 8 * kOff) : w[0];
-                            const unsigned mask = __shfl_sync(0xffffffffu, sfb_mask[r], (int) ((threadIdx.x & 28u) | (unsigned) KS));
-                            b0 = (x << 2) & mask;   // E2M1 codes where the MMA reads them: bits 5..2
-                            b1 = (x >> 2) & mask;
-                        } else {
-                            const uint8_t* q = bp[r] + KS * 32;
-                            const unsigned mask = (unsigned) ((int) (sfb_mask[r] << (24 - 8 * KS)) >> 31);
-                            b0 = *reinterpret_cast<const uint32_t*>(q + 4 * tig) & mask;
-                            b1 = *reinterpret_cast<const uint32_t*>(q + 16 + 4 * tig) & mask;
+                            const unsigned mask = (ok16 & (1u << (KS * 4 + r))) ? 0x3C3C3C3Cu : 0u;
+                            b0[r] = ((__byte_perm(w0, w32, perm) >> shift) << 2) & mask;
+                            b1[r] = ((__byte_perm(w64, w96, perm) >> shift) << 2) & mask;
+                        }
+                    } else if constexpr (CM) {   // bytes 4t..4t+3 of block KS's pairs, swizzled per KS plane
+#pragma unroll
+                        for (int r = 0; r < 4; ++r) b0[r] = *reinterpret_cast<const uint32_t*>(bs + bp_off[r] + KS * 2048);
+#pragma unroll
+                        for (int r = 0; r < 4; ++r) {
+                            const uint32_t x = b0[r];
+                            const unsigned mask = (ok16 & (1u << (KS * 4 + r))) ? 0x3C3C3C3Cu : 0u;
+                            b0[r] = (x << 2) & mask;
+                            b1[r] = (x >> 2) & mask;
+                        }
+                    } else if constexpr (W4) {   // bytes 4t..4t+3 of block KS's pairs (from a 4-byte-aligned row: funnel two words)
+                        constexpr int kOff = (KS * kB4Block + 1) & 3;
+#pragma unroll
+                        for (int r = 0; r < 4; ++r) {
+                            const uint32_t* w = reinterpret_cast<const uint32_t*>(bs + bp_off[r] + KS * kB4Block + 1 - kOff + 4 * tig);
+                            b0[r] = w[0];
+                            if constexpr (kOff != 0) b1[r] = w[1];
                         }
 #pragma unroll
+                        for (int r = 0; r < 4; ++r) {
+                            uint32_t x = b0[r];
+                            if constexpr (kOff != 0) x = __funnelshift_r(b0[r], b1[r], 8 * kOff);
+                            const unsigned mask = (ok16 & (1u << (KS * 4 + r))) ? 0x3C3C3C3Cu : 0u;
+                            b0[r] = (x << 2) & mask;   // E2M1 codes where the MMA reads them: bits 5..2
+                            b1[r] = (x >> 2) & mask;
+                        }
+                    } else {
+#pragma unroll
+                        for (int r = 0; r < 4; ++r) {
+                            const uint8_t* q = bs + bp_off[r] + KS * 32;
+                            const unsigned mask = (unsigned) ((int) (sfb_mask[r] << (24 - 8 * KS)) >> 31);
+                            b0[r] = *reinterpret_cast<const uint32_t*>(q + 4 * tig) & mask;
+                            b1[r] = *reinterpret_cast<const uint32_t*>(q + 16 + 4 * tig) & mask;
+                        }
+                    }
+#pragma unroll
+                    for (int r = 0; r < 4; ++r) {
+#pragma unroll
                         for (int mt = 0; mt < LiveMT; ++mt)
-                            mma_mxfp8<KS, W4>(acc[mt][r], af[mt], b0, b1, sfa[mt], sfb[r]);
+                            mma_mxfp8<KS, W4>(acc[mt][r], af[mt], b0[r], b1[r], sfa[mt], sfb[r]);
                     }
                 };
                 step.template operator()<0>();
@@ -576,7 +603,6 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
 
     if (!live) return;
 
-    const int base_m = warp_m * Tile + group;
     if constexpr (SWIGLU) {
         const bool scg = a.gate_softcap > 0.0f, scu = a.up_softcap > 0.0f;
         const float cg = a.gate_softcap, cu = a.up_softcap;
@@ -589,7 +615,7 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
             }
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
-                const int lr = base_m + mt * 16 + h * 8;
+                const int lr = tile_m0<W4, Tile>(warp_m, mt) + group + h * 8;
                 if (first + lr >= cnt) continue;
                 const int64_t out_row = a.dst_ids ? (int64_t) a.dst_ids[brow0 + lr] : (int64_t) (brow0 + lr);
 #pragma unroll
@@ -633,7 +659,7 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
             }
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
-                const int lr = base_m + mt * 16 + h * 8;
+                const int lr = tile_m0<W4, Tile>(warp_m, mt) + group + h * 8;
                 const bool row_live = first + lr < cnt;
                 float v[8];
                 float amax = 0.0f;
@@ -689,7 +715,7 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
             }
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
-                const int lr = base_m + mt * 16 + h * 8;
+                const int lr = tile_m0<W4, Tile>(warp_m, mt) + group + h * 8;
                 if (first + lr >= cnt) continue;
                 const int64_t tok = (int64_t) a.dst_tok[brow0 + lr];
                 const int64_t wi = a.dst_ids ? (int64_t) a.dst_ids[brow0 + lr] : (int64_t) (brow0 + lr);
@@ -712,7 +738,7 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
             }
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
-                const int lr = base_m + mt * 16 + h * 8;
+                const int lr = tile_m0<W4, Tile>(warp_m, mt) + group + h * 8;
                 if (first + lr >= cnt) continue;
                 const int64_t out_row = a.dst_ids ? (int64_t) a.dst_ids[brow0 + lr] : (int64_t) (brow0 + lr);
 #pragma unroll
