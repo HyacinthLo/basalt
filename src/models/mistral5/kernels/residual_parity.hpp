@@ -79,7 +79,7 @@ inline void test_residual(void (*expect)(bool, const char*)) {
     const size_t bytes = (4 * W * (2 * kStreams + 4) + 2 * W + 4 * kStreams) * sizeof(float) + (4 * W / 32) * 36;
     std::printf("bench stream_step write + 2 reads + q8_1, 4 rows: %.2f us %.1f GB/s\n", us, bytes / (us * 1000));
 
-    for (int WB : {3072, 4096}) {   // prompt rows must match windows at both widths
+    for (int WB : {3072, 4096, 5632}) {   // prompt rows must match windows at all model widths
         const int RB = 512;
         auto sb = rnd((size_t) RB * kStreams * WB, -2, 2, 41), ub = rnd((size_t) RB * WB, -1, 1, 42), u2 = rnd((size_t) RB * WB, -1, 1, 43);
         auto nb = rnd(WB, 0.5f, 1.5f, 44), nb2 = rnd(WB, 0.5f, 1.5f, 45);
@@ -103,6 +103,16 @@ inline void test_residual(void (*expect)(bool, const char*)) {
         expect(host(sa, sb.size()) == host(sc, sb.size()) && host(oa, (size_t) RB * WB) == host(ob, (size_t) RB * WB) &&
                    host(oa2, (size_t) RB * WB) == host(ob2, (size_t) RB * WB) && host(qa, qn) == host(qb2, qn),
                "stream_step: a chunk's rows (a block a row) are bitwise the cluster kernel's");
+        {   // Small window (4 rows) takes the cluster step_kernel<WB> on every GPU; must match block-per-row bit for bit.
+            constexpr int RC = 4;
+            cudaMemcpy(sc, sb.data(), (size_t) RC * kStreams * WB * sizeof(float), cudaMemcpyHostToDevice);
+            stream_step(sc, dub, du2, d_wl, d_rl, mf, rb, 2, eps, RC, WB, nullptr);
+            expect(host(sa, (size_t) RC * kStreams * WB) == host(sc, (size_t) RC * kStreams * WB) &&
+                       host(oa, (size_t) RC * WB) == host(ob, (size_t) RC * WB) &&
+                       host(oa2, (size_t) RC * WB) == host(ob2, (size_t) RC * WB) &&
+                       host(qa, (size_t) RC * WB / 32 * 36) == host(qb2, (size_t) RC * WB / 32 * 36),
+                   "stream_step: 4-row cluster kernel matches block-per-row bit for bit");
+        }
         namespace mx = basalt::prefill::mxfp8;
         const size_t mb = mx::act_bytes(RB, WB);
         expect(mb <= qn, "room for MXFP8 planes");

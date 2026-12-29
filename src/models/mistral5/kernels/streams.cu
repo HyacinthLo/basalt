@@ -44,13 +44,21 @@ struct StepArgs {
 // Row blockIdx.y, its slice blockIdx.x of width / kSplit values (thread t its values t + kThreads k).
 template <int Width>
 __device__ __forceinline__ void step(const StepArgs& a, int r, int slice) {
-    // A full slice has the same number of values on every lane. Only a partial slice needs bounds tests.
-    constexpr bool full = Width != 0;
-    constexpr int per = full ? Width / (kSplit * kThreads) : kPer;
-    static_assert(Width % (kSplit * kThreads) == 0);
+    // A known width eliminates runtime division and inner bounds tests; a half-slice tail is warp-uniform.
+    constexpr bool known = Width != 0;
+    constexpr int kSlice = known ? Width / kSplit : 0;
+    constexpr int per = known ? (kSlice + kThreads - 1) / kThreads : kPer;
+    constexpr bool full = known && (kSlice % kThreads == 0);
+    constexpr int kTail = full ? kThreads : (kSlice - (per - 1) * kThreads);
+    static_assert(!known || Width % (kSplit * 32) == 0);
     __shared__ float2 part[kThreads / 32];
     __shared__ float2 slice_sum[kSplit];
-    const int W = full ? Width : a.width, n = W / kSplit, base = slice * n;
+    const int W = known ? Width : a.width, n = known ? kSlice : W / kSplit, base = slice * n;
+    const auto lane_in = [&](int k) -> bool {
+        if constexpr (full) return true;
+        if constexpr (known) return k < per - 1 || (int) threadIdx.x < kTail;
+        return (int) threadIdx.x + k * kThreads < n;
+    };
     // the sublayers' gates and norms are weights: in registers before the wait, during the previous kernel's tail
     float wr[kStreams], ret[kStreams];
     if (a.write) {
@@ -67,15 +75,15 @@ __device__ __forceinline__ void step(const StepArgs& a, int r, int slice) {
         for (int s = 0; s < kStreams; ++s) f[j][s] = j < a.reads ? sigmoidf(a.read[j].logit[s]) : 0.f;
 #pragma unroll
         for (int k = 0; k < per; ++k)
-            nrm[j][k] = j < a.reads && (full || threadIdx.x + k * kThreads < n) ? a.read[j].norm[base + threadIdx.x + k * kThreads] : 0.f;
+            nrm[j][k] = j < a.reads && lane_in(k) ? a.read[j].norm[base + threadIdx.x + k * kThreads] : 0.f;
     }
     bk::pdl_wait();
     float* x = a.streams + (size_t) r * kStreams * W;
     float v[kStreams][per];
 #pragma unroll
     for (int k = 0; k < per; ++k) {
+        if (!lane_in(k)) break;
         const int i = base + threadIdx.x + k * kThreads;
-        if (!full && threadIdx.x + k * kThreads >= n) break;
         float u = 0.f;
         if (a.write) {
             u = a.update[(size_t) r * W + i];
@@ -96,7 +104,7 @@ __device__ __forceinline__ void step(const StepArgs& a, int r, int slice) {
     float o[2][per], ss[2] = {0.f, 0.f};
 #pragma unroll
     for (int k = 0; k < per; ++k) {
-        const bool in = (full || threadIdx.x + k * kThreads < n);
+        const bool in = lane_in(k);
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
             float t = 0.f;
@@ -133,7 +141,7 @@ __device__ __forceinline__ void step(const StepArgs& a, int r, int slice) {
         const StreamRead& rd = a.read[j];
 #pragma unroll
         for (int k = 0; k < per; ++k) {
-            if (!full && threadIdx.x + k * kThreads >= n) break;
+            if (!lane_in(k)) break;
             const int i = base + threadIdx.x + k * kThreads;
             const float y = o[j][k] * inv[j] * nrm[j][k];
             rd.out[(size_t) r * W + i] = y;
@@ -254,38 +262,48 @@ __global__ void __launch_bounds__(kSplit * kThreads) step_rows_kernel(const Step
     }
 }
 
-__device__ __forceinline__ void put_block_v4(float4 y, void* planes, int r, int rows, int W, int iv, int lane) {
+template <bool ScaleAlign4>
+__device__ __forceinline__ void put_block_v4(float4 y, void* planes, int r, int rows, int W, int iv, int lane, bool half) {
     float amax = fmaxf(fmaxf(fabsf(y.x), fabsf(y.y)), fmaxf(fabsf(y.z), fabsf(y.w)));
 #pragma unroll
     for (int d = 4; d >= 1; d >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, d));
     float sc;
     const uint8_t sb = prefill::mxfp8::block_scale(amax, sc);
-    const uint16_t p0 =
-        (uint16_t) __nv_cvt_float2_to_fp8x2(make_float2(y.x * sc, y.y * sc), __NV_SATFINITE, __NV_E4M3);
-    const uint16_t p1 =
-        (uint16_t) __nv_cvt_float2_to_fp8x2(make_float2(y.z * sc, y.w * sc), __NV_SATFINITE, __NV_E4M3);
     auto* codes = static_cast<uint8_t*>(planes);
-    *reinterpret_cast<uint32_t*>(codes + (size_t) r * W + (size_t) iv * 4) = (uint32_t) p0 | ((uint32_t) p1 << 16);
-    const uint32_t s0 = __shfl_sync(0xffffffffu, (uint32_t) sb, 0);
-    const uint32_t s1 = __shfl_sync(0xffffffffu, (uint32_t) sb, 8);
-    const uint32_t s2 = __shfl_sync(0xffffffffu, (uint32_t) sb, 16);
-    const uint32_t s3 = __shfl_sync(0xffffffffu, (uint32_t) sb, 24);
-    if (lane == 0) {
-        auto* scales = codes + prefill::mxfp8::scale_off(rows, W);
-        *reinterpret_cast<uint32_t*>(scales + (size_t) r * (W >> 5) + ((size_t) iv >> 3)) =
-            s0 | (s1 << 8) | (s2 << 16) | (s3 << 24);
+    if (!half || lane < 16) {
+        const uint16_t p0 =
+            (uint16_t) __nv_cvt_float2_to_fp8x2(make_float2(y.x * sc, y.y * sc), __NV_SATFINITE, __NV_E4M3);
+        const uint16_t p1 =
+            (uint16_t) __nv_cvt_float2_to_fp8x2(make_float2(y.z * sc, y.w * sc), __NV_SATFINITE, __NV_E4M3);
+        *reinterpret_cast<uint32_t*>(codes + (size_t) r * W + (size_t) iv * 4) = (uint32_t) p0 | ((uint32_t) p1 << 16);
+    }
+    auto* scales = codes + prefill::mxfp8::scale_off(rows, W);
+    if constexpr (ScaleAlign4) {
+        const uint32_t s0 = __shfl_sync(0xffffffffu, (uint32_t) sb, 0);
+        const uint32_t s1 = __shfl_sync(0xffffffffu, (uint32_t) sb, 8);
+        const uint32_t s2 = __shfl_sync(0xffffffffu, (uint32_t) sb, 16);
+        const uint32_t s3 = __shfl_sync(0xffffffffu, (uint32_t) sb, 24);
+        if (lane == 0)
+            *reinterpret_cast<uint32_t*>(scales + (size_t) r * (W >> 5) + ((size_t) iv >> 3)) =
+                s0 | (s1 << 8) | (s2 << 16) | (s3 << 24);
+    } else if ((lane & 7) == 0 && (!half || lane < 16)) {
+        scales[(size_t) r * (W >> 5) + ((size_t) iv >> 3)] = sb;
     }
 }
 
-// Vectorized 4-wide block-per-row step (256 threads = 8 warps = 1 warp/slice) for W in {3072, 4096} without q8_1.
+// Vectorized 4-wide block-per-row step (256 threads = 8 warps = 1 warp/slice) for W in {3072, 4096, 5632} without q8_1.
 // Lane L owns 4 consecutive virtual threads (4*L + 0..3) of slice sl: accumulates 4 independent ss lanes in k order,
 // mirrors original XOR 16,8,4 via XOR 4,2,1 and XOR 2,1 via (x+z)+(y+w), then sums lanes 0,8,16,24 in order.
 // Bit-exact against step_kernel / step_rows_kernel while using float4/uint2/uint32_t coalesced memory ops, hoisted
 // gate sigmoids, and a single CTA barrier for the norm reduction.
-template <int Per, bool MX>
+template <int Width, bool MX>
 __global__ void __launch_bounds__(kSplit * 32) step_rows_v4_kernel(const StepArgs a) {
-    constexpr int W = kSplit * 128 * Per;
-    constexpr int kSliceVecs = 32 * Per;
+    constexpr int W = Width;
+    constexpr int kSliceVecs = (W / kSplit) / 4;
+    constexpr int Per = (kSliceVecs + 31) / 32;
+    constexpr bool kTailHalf = (kSliceVecs % 32) == 16;
+    constexpr bool kScaleAlign4 = (kSliceVecs % 32) == 0;
+    static_assert(kScaleAlign4 || kTailHalf, "slice vector width must be 32*n or 32*n + 16");
     __shared__ float s_wr[kStreams];
     __shared__ float s_ret[kStreams];
     __shared__ float s_f[MX ? 1 : 2][kStreams];
@@ -312,6 +330,7 @@ __global__ void __launch_bounds__(kSplit * 32) step_rows_v4_kernel(const StepArg
     const bool r1_live = !MX && a.reads > 1;
 #pragma unroll
     for (int k = 0; k < Per; ++k) {
+        if (kTailHalf && k == Per - 1 && lane >= 16) break;
         const int iv = base_v + k * 32 + lane;
         float4 u = make_float4(0.f, 0.f, 0.f, 0.f);
         if (has_w) {
@@ -396,6 +415,7 @@ __global__ void __launch_bounds__(kSplit * 32) step_rows_v4_kernel(const StepArg
             float4 s = make_float4(0.f, 0.f, 0.f, 0.f);
 #pragma unroll
             for (int k = 0; k < Per; ++k) {
+                if (kTailHalf && k == Per - 1 && lane >= 16) break;
                 const float4 t1 = o[1][k];
                 s.x += t1.x * t1.x;
                 s.y += t1.y * t1.y;
@@ -422,31 +442,38 @@ __global__ void __launch_bounds__(kSplit * 32) step_rows_v4_kernel(const StepArg
         const float4* nrm4 = reinterpret_cast<const float4*>(rd.norm);
 #pragma unroll
         for (int k = 0; k < Per; ++k) {
+            const bool half = kTailHalf && k == Per - 1;
+            const bool active = !half || lane < 16;
             const int iv = base_v + k * 32 + lane;
-            const float4 nrm = nrm4[iv];
-            const float4 y = make_float4(o[j][k].x * inv[j] * nrm.x, o[j][k].y * inv[j] * nrm.y,
-                                         o[j][k].z * inv[j] * nrm.z, o[j][k].w * inv[j] * nrm.w);
+            float4 y = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (active) {
+                const float4 nrm = nrm4[iv];
+                y = make_float4(o[j][k].x * inv[j] * nrm.x, o[j][k].y * inv[j] * nrm.y,
+                                o[j][k].z * inv[j] * nrm.z, o[j][k].w * inv[j] * nrm.w);
+            }
             if constexpr (MX) {
-                put_block_v4(y, rd.out_mx, r, (int) gridDim.x, W, iv, lane);
+                put_block_v4<kScaleAlign4>(y, rd.out_mx, r, (int) gridDim.x, W, iv, lane, half);
             } else if (rd.out_bf16) {
-                const uint16_t h0 = bk::bf16_from_f32(y.x);
-                const uint16_t h1 = bk::bf16_from_f32(y.y);
-                const uint16_t h2 = bk::bf16_from_f32(y.z);
-                const uint16_t h3 = bk::bf16_from_f32(y.w);
-                *reinterpret_cast<uint2*>(rd.out_bf16 + (size_t) r * W + (size_t) iv * 4) =
-                    make_uint2((uint32_t) h0 | ((uint32_t) h1 << 16), (uint32_t) h2 | ((uint32_t) h3 << 16));
-                if (rd.out_bf16_lo) {
-                    const uint16_t l0 = emit_bf16_lo(y.x, h0);
-                    const uint16_t l1 = emit_bf16_lo(y.y, h1);
-                    const uint16_t l2 = emit_bf16_lo(y.z, h2);
-                    const uint16_t l3 = emit_bf16_lo(y.w, h3);
-                    *reinterpret_cast<uint2*>(rd.out_bf16_lo + (size_t) r * W + (size_t) iv * 4) =
-                        make_uint2((uint32_t) l0 | ((uint32_t) l1 << 16), (uint32_t) l2 | ((uint32_t) l3 << 16));
+                if (active) {
+                    const uint16_t h0 = bk::bf16_from_f32(y.x);
+                    const uint16_t h1 = bk::bf16_from_f32(y.y);
+                    const uint16_t h2 = bk::bf16_from_f32(y.z);
+                    const uint16_t h3 = bk::bf16_from_f32(y.w);
+                    *reinterpret_cast<uint2*>(rd.out_bf16 + (size_t) r * W + (size_t) iv * 4) =
+                        make_uint2((uint32_t) h0 | ((uint32_t) h1 << 16), (uint32_t) h2 | ((uint32_t) h3 << 16));
+                    if (rd.out_bf16_lo) {
+                        const uint16_t l0 = emit_bf16_lo(y.x, h0);
+                        const uint16_t l1 = emit_bf16_lo(y.y, h1);
+                        const uint16_t l2 = emit_bf16_lo(y.z, h2);
+                        const uint16_t l3 = emit_bf16_lo(y.w, h3);
+                        *reinterpret_cast<uint2*>(rd.out_bf16_lo + (size_t) r * W + (size_t) iv * 4) =
+                            make_uint2((uint32_t) l0 | ((uint32_t) l1 << 16), (uint32_t) l2 | ((uint32_t) l3 << 16));
+                    }
                 }
-                if (rd.out_mx) put_block_v4(y, rd.out_mx, r, (int) gridDim.x, W, iv, lane);
+                if (rd.out_mx) put_block_v4<kScaleAlign4>(y, rd.out_mx, r, (int) gridDim.x, W, iv, lane, half);
             } else if (rd.out_mx) {
-                put_block_v4(y, rd.out_mx, r, (int) gridDim.x, W, iv, lane);
-            } else if (rd.out) {
+                put_block_v4<kScaleAlign4>(y, rd.out_mx, r, (int) gridDim.x, W, iv, lane, half);
+            } else if (active && rd.out) {
                 reinterpret_cast<float4*>(rd.out + (size_t) r * W)[iv] = y;
             }
         }
@@ -489,7 +516,7 @@ void stream_step(float* streams, const float* update, const float* update2, cons
     StepArgs a{streams, update, update2, write, retain, max_forget, eps, width, n_reads, {}};
     bool special_out = false;
     bool any_q = false;
-    bool aligned_v4 = (width == 3072 || width == 4096) &&
+    bool aligned_v4 = (width == 3072 || width == 4096 || width == 5632) &&
                       ((reinterpret_cast<uintptr_t>(streams) & 15u) == 0u) &&
                       (!write || ((reinterpret_cast<uintptr_t>(update) & 15u) == 0u &&
                                   (!update2 || (reinterpret_cast<uintptr_t>(update2) & 15u) == 0u)));
@@ -514,17 +541,15 @@ void stream_step(float* streams, const float* update, const float* update2, cons
     const bool mx_only = n_reads == 1 && reads[0].out_mx && !reads[0].out_bf16 && !reads[0].out_bf16_lo && !reads[0].out &&
                          !reads[0].out_q;
     if (use_rows && aligned_v4 && !any_q) {
-        if (width == 3072) {
+        const auto go_v4 = [&]<int Width>() {
             if (mx_only)
-                bk::launch_pdl(step_rows_v4_kernel<3, true>, dim3((unsigned) rows), dim3(kSplit * 32), 0, (cudaStream_t) stream, a);
+                bk::launch_pdl(step_rows_v4_kernel<Width, true>, dim3((unsigned) rows), dim3(kSplit * 32), 0, (cudaStream_t) stream, a);
             else
-                bk::launch_pdl(step_rows_v4_kernel<3, false>, dim3((unsigned) rows), dim3(kSplit * 32), 0, (cudaStream_t) stream, a);
-        } else {
-            if (mx_only)
-                bk::launch_pdl(step_rows_v4_kernel<4, true>, dim3((unsigned) rows), dim3(kSplit * 32), 0, (cudaStream_t) stream, a);
-            else
-                bk::launch_pdl(step_rows_v4_kernel<4, false>, dim3((unsigned) rows), dim3(kSplit * 32), 0, (cudaStream_t) stream, a);
-        }
+                bk::launch_pdl(step_rows_v4_kernel<Width, false>, dim3((unsigned) rows), dim3(kSplit * 32), 0, (cudaStream_t) stream, a);
+        };
+        if (width == 3072) go_v4.template operator()<3072>();
+        else if (width == 4096) go_v4.template operator()<4096>();
+        else go_v4.template operator()<5632>();
     } else if (mx_only)
         bk::launch_pdl(rows_kernel(true), dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (cudaStream_t) stream, a);
     else if (use_rows)   // a block a row, the same sums in the same order
@@ -542,7 +567,7 @@ void stream_step(float* streams, const float* update, const float* update2, cons
         if (rows_sat)
             bk::launch_pdl(rows_kernel(false), dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (cudaStream_t) stream, a);
         else {
-            auto kernel = width == 3072 ? step_kernel<3072> : step_kernel<0>;
+            auto kernel = width == 3072 ? step_kernel<3072> : width == 5632 ? step_kernel<5632> : step_kernel<0>;
             bk::launch_pdl(kernel, dim3(kSplit, (unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, a);
         }
     }
