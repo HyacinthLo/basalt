@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <type_traits>
 
 namespace basalt::models::mistral5 {
 namespace {
@@ -343,7 +344,6 @@ __global__ void __launch_bounds__(kTopThreads) idx_topk_merge_groups_kernel(
                           [&](int rank, int64_t i, uint32_t) { sel[(size_t) r * top_k + rank] = (int32_t) (cr[i] & 0xffffffffu); });
 }
 
-// Negative r0 encodes sel_remapped == true (~r0 is the starting row), keeping the 14-arg kernel ABI and register budget.
 template <KvFmt F, int MAX_H = kSdsaHeadTile, bool TILED = false>
 __global__ void __launch_bounds__(kAttnThreads, 2) attend_kernel(
     const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos, const int32_t* __restrict__ sel,
@@ -351,11 +351,22 @@ __global__ void __launch_bounds__(kAttnThreads, 2) attend_kernel(
     const uint8_t* const* __restrict__ row_cache, int64_t cs, int chunks, Part* __restrict__ parts,
     float* __restrict__ outs, int r0) {
     bk::pdl_wait();
-    const bool sel_remapped = r0 < 0;
-    const int row0 = sel_remapped ? ~r0 : r0;
-    const uint8_t* __restrict__ cache = row_cache ? row_cache[row0 + (TILED ? blockIdx.z : blockIdx.y)] : cache0;
-    attend_tiles_stage<F, false, MAX_H, TILED>(q, ld_q, pos, sel, heads, top_k, scale, cache, (size_t) cs, chunks, parts,
-                                               outs, nullptr, row0, sel_remapped);
+    const uint8_t* __restrict__ cache = row_cache ? row_cache[r0 + (TILED ? blockIdx.z : blockIdx.y)] : cache0;
+    attend_tiles_stage<F, false, MAX_H, TILED, false>(q, ld_q, pos, sel, heads, top_k, scale, cache, (size_t) cs, chunks,
+                                                      parts, outs, nullptr, r0, false);
+}
+
+// Host-resident SdsaKvStream decode: sel holds remapped GPU slot indices even when n <= top_k (FORCE_SEL = true).
+template <KvFmt F, int MAX_H = kSdsaHeadTile, bool TILED = false>
+__global__ void __launch_bounds__(kAttnThreads, (F == KvFmt::Int8 && MAX_H == kSdsaHeadTile && TILED) ? 1 : 2)
+attend_kernel_mapped(const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos,
+                     const int32_t* __restrict__ sel, int heads, int top_k, float scale,
+                     const uint8_t* __restrict__ cache0, const uint8_t* const* __restrict__ row_cache, int64_t cs,
+                     int chunks, Part* __restrict__ parts, float* __restrict__ outs, int r0) {
+    bk::pdl_wait();
+    const uint8_t* __restrict__ cache = row_cache ? row_cache[r0 + (TILED ? blockIdx.z : blockIdx.y)] : cache0;
+    attend_tiles_stage<F, false, MAX_H, TILED, true>(q, ld_q, pos, sel, heads, top_k, scale, cache, (size_t) cs, chunks,
+                                                     parts, outs, nullptr, r0, true);
 }
 
 constexpr int kRowBlocksPerSm = 2;
@@ -488,27 +499,26 @@ void launch_sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const 
         const int n = std::min(slice, rows - r0);
         const dim3 agrid = tiled ? dim3((unsigned) head_tiles(heads, kSdsaHeadTile), (unsigned) chunks, (unsigned) n)
                                  : dim3((unsigned) chunks, (unsigned) n, 1u);
-        const int r0_arg = sel_remapped ? ~r0 : r0;
         const auto attend = [&](auto kernel) {
             bk::launch_pdl(kernel, agrid, dim3(kAttnThreads), 0, st, q, ld_q, pos, sel, heads, top_k, scale, c.kv, row_kv, cs,
-                           chunks, parts, outs, r0_arg);
+                           chunks, parts, outs, r0);
+        };
+        auto dispatch = [&](auto fmt_tag) {
+            constexpr KvFmt F = decltype(fmt_tag)::value;
+            if (!sel_remapped) {
+                if (h8) attend(attend_kernel<F, 8>);
+                else if (tiled) attend(attend_kernel<F, kSdsaHeadTile, true>);
+                else attend(attend_kernel<F, kSdsaHeadTile>);
+            } else {
+                if (h8) attend(attend_kernel_mapped<F, 8>);
+                else if (tiled) attend(attend_kernel_mapped<F, kSdsaHeadTile, true>);
+                else attend(attend_kernel_mapped<F, kSdsaHeadTile>);
+            }
         };
         switch (c.fmt) {
-            case KvFmt::Fp8:
-                if (h8) attend(attend_kernel<KvFmt::Fp8, 8>);
-                else if (tiled) attend(attend_kernel<KvFmt::Fp8, kSdsaHeadTile, true>);
-                else attend(attend_kernel<KvFmt::Fp8, kSdsaHeadTile>);
-                break;
-            case KvFmt::Int8:
-                if (h8) attend(attend_kernel<KvFmt::Int8, 8>);
-                else if (tiled) attend(attend_kernel<KvFmt::Int8, kSdsaHeadTile, true>);
-                else attend(attend_kernel<KvFmt::Int8, kSdsaHeadTile>);
-                break;
-            case KvFmt::Bf16:
-                if (h8) attend(attend_kernel<KvFmt::Bf16, 8>);
-                else if (tiled) attend(attend_kernel<KvFmt::Bf16, kSdsaHeadTile, true>);
-                else attend(attend_kernel<KvFmt::Bf16, kSdsaHeadTile>);
-                break;
+            case KvFmt::Fp8: dispatch(std::integral_constant<KvFmt, KvFmt::Fp8>{}); break;
+            case KvFmt::Int8: dispatch(std::integral_constant<KvFmt, KvFmt::Int8>{}); break;
+            case KvFmt::Bf16: dispatch(std::integral_constant<KvFmt, KvFmt::Bf16>{}); break;
         }
         const dim3 mgrid((unsigned) heads, (unsigned) n);
         bk::launch_pdl(tiled ? merge_kernel<Q8, true> : merge_kernel<Q8, false>, mgrid, dim3(kAttnThreads), 0, st, pos, heads,
