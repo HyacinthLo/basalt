@@ -37,6 +37,7 @@
 
 namespace basalt::kernels::cpu {
 namespace sectors { struct Plan; }
+struct SparseDownPlan;
 
 /// One expert for the `nt` tokens of a verify window that were routed to it.  Every token's output is bitwise the
 /// single-token job's.
@@ -173,6 +174,16 @@ public:
     static void group_rows(int g, int groups, int rows, int& lo, int& hi) {
         lo = (int) ((int64_t) rows * g / groups);
         hi = (int) ((int64_t) rows * (g + 1) / groups);
+    }
+    /// Granularity-aligned variant of group_rows: cuts in whole blocks of `gran` when `rows % gran == 0`.
+    static void group_rows_gran(int g, int groups, int rows, int gran, int& lo, int& hi) {
+        if (gran <= 1 || rows % gran != 0) {
+            group_rows(g, groups, rows, lo, hi);
+            return;
+        }
+        const int nblk = rows / gran;
+        lo = (int) ((int64_t) nblk * g / groups) * gran;
+        hi = (int) ((int64_t) nblk * (g + 1) / groups) * gran;
     }
     static constexpr int kMaxSplitMulti = 96;
     /// Row-range tasks per thread in each phase of the multi-token paths.  The cores differ in speed, so a thread
@@ -365,7 +376,7 @@ private:
         std::atomic<uint64_t> h{0};
     };
     GroupHead ghead_[kMaxGroups];
-    int group_gu_parts_ = 1, group_d_parts_ = 1, group_tail_ = 1;
+    int group_gu_parts_ = 1, group_d_parts_ = 1, group_tail_ = 1, group_d_tail_ = 1;
     /// part_row over `rows` rows with `tail` quarter-size parts at the end.
     static int part_row_tail(int part, int parts, int rows, int tail);
     // warming: per group its byte spans in the order they are read and the next one to claim
@@ -395,6 +406,9 @@ private:
     std::chrono::steady_clock::time_point pend_t0_{};
     std::unique_ptr<sectors::Plan[]> sector_plans_;
     bool sector_plans_tried_ = false;
+    static constexpr int kSparsePlanChunks = (MAXT + 3) / 4;
+    std::unique_ptr<SparseDownPlan[]> sparse_plans_;
+    bool sparse_plans_tried_ = false;
     std::vector<SplitBufMulti> split_multi_;
     struct Exl3PoolBuf;
     std::vector<std::unique_ptr<Exl3PoolBuf>> exl3_buf_;   ///< lazy once-per-expert prepped Exl3Act cache (empty for non-EXL3/STQ)

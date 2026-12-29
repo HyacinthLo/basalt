@@ -122,9 +122,12 @@ void ExpertPool::native_down_range(int e, int r0, int r1) {
     if (jf.sparse_down) {
         const float* ff[MAXT];
         for (int t = 0; t < j.nt; ++t) ff[t] = sb.ff[t];
+        const SparseDownPlan* p = (sparse_plans_ && j.nt <= MAXT) ? &sparse_plans_[(size_t) e * kSparsePlanChunks] : nullptr;
         static const bool avx512 = cpu_avx512_novbmi_ok();
-        if (avx512) mxfp4_512_sparse_down_rows(j.blob + jf.down_off, (int) jf.n_embd, (int) jf.n_ff, ff, j.nt, j.out, r0, r1);
-        else mxfp4_256_sparse_down_rows(j.blob + jf.down_off, (int) jf.n_embd, (int) jf.n_ff, ff, j.nt, j.out, r0, r1);
+        if (avx512)
+            mxfp4_512_sparse_down_rows(j.blob + jf.down_off, (int) jf.n_embd, (int) jf.n_ff, ff, j.nt, j.out, r0, r1, p);
+        else
+            mxfp4_256_sparse_down_rows(j.blob + jf.down_off, (int) jf.n_embd, (int) jf.n_ff, ff, j.nt, j.out, r0, r1, p);
         return;
     }
     if (q2_native_kernels(jf.d_type) && jf.n_ff <= kActMaxWidth) {
@@ -212,7 +215,19 @@ void ExpertPool::down_rows_done(int e, int r0, int r1) {
 void ExpertPool::native_quantize(int e) {
     SplitBufMulti& sb = split_multi_[(size_t) e];
     const NativeFmt& jf = mjobs_[e].fmt ? *mjobs_[e].fmt : *nfmt_;
-    if (jf.sparse_down) return;
+    if (jf.sparse_down) {
+        if constexpr (platform::kX86) {
+            if (sparse_plans_ && mjobs_[e].nt > 0 && mjobs_[e].nt <= MAXT) {
+                const float* ff[MAXT];
+                for (int t = 0; t < mjobs_[e].nt; ++t) ff[t] = sb.ff[t];
+                static const bool avx512 = cpu_avx512_novbmi_ok();
+                SparseDownPlan* p = &sparse_plans_[(size_t) e * kSparsePlanChunks];
+                if (avx512) mxfp4_512_sparse_down_plan((int) jf.n_ff, ff, mjobs_[e].nt, p);
+                else mxfp4_256_sparse_down_plan((int) jf.n_ff, ff, mjobs_[e].nt, p);
+            }
+        }
+        return;
+    }
     if (exl3_supported(jf.gu_type) || stq_pair_supported(jf.gu_type)) {
         const Exl3Isa isa = exl3_isa();
         float* gp[MAXT];

@@ -508,7 +508,12 @@ int check_sparse_down(int H, int FF) {
     for (bool wide : {false, true}) {
         if (wide && !cpu::cpu_avx512_novbmi_ok()) continue;
         rng.seed(4051 + H);   // the same h on both ISAs
-        const auto sparse = wide ? cpu::mxfp4_512_sparse_down_rows : cpu::mxfp4_256_sparse_down_rows;
+        const auto sparse = [&](const uint8_t* w, int ne, int nf, const float* const* f, int n, float* const* o, int a,
+                                int b, const cpu::SparseDownPlan* pl = nullptr) {
+            if (wide) cpu::mxfp4_512_sparse_down_rows(w, ne, nf, f, n, o, a, b, pl);
+            else cpu::mxfp4_256_sparse_down_rows(w, ne, nf, f, n, o, a, b, pl);
+        };
+        const auto plan_fn = wide ? cpu::mxfp4_512_sparse_down_plan : cpu::mxfp4_256_sparse_down_plan;
         const auto dense = wide ? cpu::mxfp4_512_down_rows : cpu::mxfp4_256_down_rows;
         const auto* q = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0);
         const auto* dw = ggml_get_type_traits(GGML_TYPE_MXFP4);
@@ -569,6 +574,14 @@ int check_sparse_down(int H, int FF) {
                         q8_rel = std::max(q8_rel, eq / std::max(1e-3, std::abs(ref)));
                         if (!std::isfinite(v) || ef > 1e-4 + 1e-4 * std::abs(ref)) ++bad_sp;
                     }
+                cpu::SparseDownPlan pl[2];
+                plan_fn(FF, ffp + off, nt, pl);
+                std::vector<std::vector<float>> planned(nt, std::vector<float>(H));
+                float* po[T];
+                for (int t = 0; t < nt; ++t) po[t] = planned[t].data();
+                sparse(w_perm.data(), H, FF, ffp + off, nt, po, 0, H, pl);
+                for (int t = 0; t < nt; ++t)
+                    if (std::memcmp(po[t], dn_out[t], (size_t) H * sizeof(float)) != 0) ++bad_sp;
                 if (wide) {
                     std::vector<std::vector<float>> narrow(nt, std::vector<float>(H));
                     float* out[T];
@@ -683,7 +696,7 @@ void bench_sparse_down(int H, int FF, int threads) {
                         if (mode == 0) {
                             dense(dn_arena.data() + (size_t) e * dn_bytes, dn_row, FF, hp, nt, op, r0, r1);
                         } else {
-                            sparse(dn_perm.data() + (size_t) e * dn_bytes, H, FF, fp, nt, op, r0, r1);
+                            sparse(dn_perm.data() + (size_t) e * dn_bytes, H, FF, fp, nt, op, r0, r1, nullptr);
                         }
                     }
                 secs[tid] = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -879,16 +892,9 @@ int main(int argc, char** argv) {
         std::mt19937 rng(9001);
         std::uniform_real_distribution<float> ud(-120.f, 120.f);
         for (int i = 0; i < N; ++i) src[i] = ud(rng);
-        src[0] = 0.f;
-        src[1] = -0.f;
-        src[2] = -1e20f;
-        src[3] = 1e20f;
-        src[4] = std::numeric_limits<float>::infinity();
-        src[5] = -std::numeric_limits<float>::infinity();
-        src[6] = std::nanf("");
-        src[7] = 1e-7f;
-        src[8] = 7.9f * 30.f;
-        src[9] = 9.5f * 30.f;
+        const float edges[] = {0.f, -0.f, -1e20f, 1e20f, std::numeric_limits<float>::infinity(),
+                               -std::numeric_limits<float>::infinity(), std::nanf(""), 1e-7f, 7.9f * 30.f, 9.5f * 30.f};
+        for (size_t i = 0; i < std::size(edges); ++i) src[i] = edges[i];
         int rbad = 0;
         for (float cap : {16.f, 30.f}) {
             std::vector<float> a2 = src, a2s = src, a5 = src, a5s = src;
@@ -911,15 +917,12 @@ int main(int argc, char** argv) {
                     if (!std::isnan(a2[i])) ++rbad;
                     continue;
                 }
-                const double x = src[i];
-                const double v = x <= 0.0 ? 0.0 : (double) cap * std::tanh(x / (double) cap);
-                const double ref = v * v;
-                const double err = std::abs((double) a2[i] - ref);
+                const double x = src[i], v = x <= 0.0 ? 0.0 : (double) cap * std::tanh(x / (double) cap), ref = v * v;
                 if (x <= 0.0 && (a2[i] != 0.f || std::signbit(a2[i]))) ++rbad;
-                if (err > 1e-6 * std::max(1.0, ref) + 1e-6) ++rbad;
+                if (std::abs((double) a2[i] - ref) > 1e-6 * std::max(1.0, ref) + 1e-6) ++rbad;
             }
         }
-        // Two sequential ExpertPool layers reusing the exact same act buffer addresses must not serve stale cached preps.
+        // Sequential ExpertPool layers reusing act addresses + grouped L3 sparse_down (mode 9) at 1536 x 7168.
         {
             constexpr int H = 1536, FF = 7168, T = 5;
             cpu::NativeFmt f{};
@@ -931,6 +934,7 @@ int main(int argc, char** argv) {
             cpu::mxfp4_permute_down_colmajor(blob.data() + f.down_off, H, FF);
             f.sparse_down = true;
             cpu::ExpertPool pool(4);
+            const auto cores = cpu::detect_cpu_topology(false).worker_cores;
             std::vector<std::vector<uint8_t>> act(T, std::vector<uint8_t>(cpu::kNativeActBytes));
             std::vector<std::vector<float>> out0(T, std::vector<float>(H)), out1(T, std::vector<float>(H));
             std::vector<float> xv(H);
@@ -944,16 +948,9 @@ int main(int argc, char** argv) {
                 jobs[0].blob = jobs[1].blob = blob.data();
                 jobs[0].nt = T;
                 jobs[1].nt = 3;
-                for (int t = 0; t < T; ++t) {
-                    jobs[0].nact[t] = act[t].data();
-                    jobs[0].out[t] = out0[t].data();
-                }
-                for (int t = 0; t < 3; ++t) {
-                    jobs[1].nact[t] = act[t * 2].data();
-                    jobs[1].out[t] = out1[t].data();
-                }
-                pool.run_split_multi_native(f, jobs, 2);
-                // Re-running standalone with act_epoch == 0 must match the pooled cached result bit for bit.
+                for (int t = 0; t < T; ++t) { jobs[0].nact[t] = act[t].data(); jobs[0].out[t] = out0[t].data(); }
+                for (int t = 0; t < 3; ++t) { jobs[1].nact[t] = act[t * 2].data(); jobs[1].out[t] = out1[t].data(); }
+                // Standalone reference with act_epoch == 0 and on-the-fly sparse plan.
                 std::vector<std::vector<float>> ref_ff(T, std::vector<float>(FF)), ref_out(T, std::vector<float>(H));
                 const void* ap[T];
                 float *ffp[T], *op[T];
@@ -969,13 +966,26 @@ int main(int argc, char** argv) {
                     cpu::mxfp4_512_sparse_down_rows(blob.data() + f.down_off, H, FF, cffp, T, op, 0, H);
                 else
                     cpu::mxfp4_256_sparse_down_rows(blob.data() + f.down_off, H, FF, cffp, T, op, 0, H);
+                pool.run_split_multi_native(f, jobs, 2);
                 for (int t = 0; t < T; ++t)
                     if (std::memcmp(out0[t].data(), ref_out[t].data(), (size_t) H * sizeof(float)) != 0) ++rbad;
                 for (int t = 0; t < 3; ++t)
                     if (std::memcmp(out1[t].data(), ref_out[t * 2].data(), (size_t) H * sizeof(float)) != 0) ++rbad;
+                std::vector<std::vector<int>> grps;
+                for (size_t gi = 0; gi < cores.size() && gi < 3; ++gi) grps.push_back({cores[gi]});
+                if (layer == 1 && grps.size() >= 2 && pool.split_by_groups(grps)) {
+                    for (int t = 0; t < T; ++t) std::fill(out0[t].begin(), out0[t].end(), -77.f);
+                    for (int t = 0; t < 3; ++t) std::fill(out1[t].begin(), out1[t].end(), -77.f);
+                    if (!pool.start_split_multi_native(f, jobs, 2)) ++rbad;
+                    pool.finish_split_multi_native();
+                    for (int t = 0; t < T; ++t)
+                        if (std::memcmp(out0[t].data(), ref_out[t].data(), (size_t) H * sizeof(float)) != 0) ++rbad;
+                    for (int t = 0; t < 3; ++t)
+                        if (std::memcmp(out1[t].data(), ref_out[t * 2].data(), (size_t) H * sizeof(float)) != 0) ++rbad;
+                }
             }
         }
-        std::printf("  relu2_cap + pool act_epoch cache (1536x7168): %s\n", rbad ? "FAIL" : "ok");
+        std::printf("  relu2_cap + pool act_epoch & grouped sparse_down (1536x7168): %s\n", rbad ? "FAIL" : "ok");
         bad += rbad;
     }
     bad += check_sparse_down(64, 32);      // single chunk, single group

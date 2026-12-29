@@ -19,9 +19,24 @@ bool ExpertPool::split_by_groups(const std::vector<std::vector<int>>& groups) {
     idle_stop();
     wait_parked("before pinning the workers to their groups");
     std::vector<int> wg((size_t) n_);
+    std::vector<std::vector<int>> smt_plan;
+    if (!topo_.is_hybrid && n_ > 1) {
+        std::vector<int> allowed = topo_.worker_cores;
+        if (topo_.host_core >= 0) allowed.push_back(topo_.host_core);
+        const int hcpu = basalt::platform::current_cpu();
+        smt_plan = plan_l3_smt_worker_groups(n_, tune_low_, hcpu >= 0 ? hcpu : topo_.host_core, groups, allowed);
+        if ((int) smt_plan.size() != n_) smt_plan.clear();
+        for (const auto& mask : smt_plan) {
+            if (mask.empty() || mask[0] < 0 || mask[0] >= (int) cg.size() || cg[(size_t) mask[0]] < 0) {
+                smt_plan.clear();
+                break;
+            }
+        }
+    }
     for (int i = 0; i < n_; ++i) {
-        wg[(size_t) i] = i % G;
-        if (!basalt::platform::pin_thread_to_cpus(threads_[(size_t) i], groups[(size_t) (i % G)])) {
+        const std::vector<int>& mask = smt_plan.empty() ? groups[(size_t) (i % G)] : smt_plan[(size_t) i];
+        wg[(size_t) i] = smt_plan.empty() ? (i % G) : cg[(size_t) mask[0]];
+        if (!basalt::platform::pin_thread_to_cpus(threads_[(size_t) i], mask)) {
             basalt::log::warn("basalt", "expert pool: cannot pin worker %d to its L3 group", i);
             return false;
         }
@@ -50,13 +65,14 @@ void ExpertPool::warm_expert(const NativeFmt& f, const uint8_t* blob) {
     const auto add = [&](int g, const uint8_t* p, uint64_t n) {
         for (uint64_t o = 0; o < n; o += kChunk) warm_[g].push_back({p + o, (uint32_t) (std::min)(kChunk, n - o)});
     };
+    const int gu_gran = (f.sparse_down || f.relu2_cap > 0.f) && f.n_ff % 16 == 0 ? 16 : 1;
     for (int g = 0; g < n_groups_; ++g) {
         int flo = 0, fhi = 0, dlo = 0, dhi = 0;
-        group_rows(g, n_groups_, (int) f.n_ff, flo, fhi);
+        group_rows_gran(g, n_groups_, (int) f.n_ff, gu_gran, flo, fhi);
         group_rows(g, n_groups_, (int) f.n_embd, dlo, dhi);
         if (f.relu2_cap <= 0.f) add(g, blob + (size_t) flo * f.gu_row, (uint64_t) (fhi - flo) * f.gu_row);   // gateless: no gate rows
         add(g, blob + f.up_off + (size_t) flo * f.up_row, (uint64_t) (fhi - flo) * f.up_row);
-        add(g, blob + f.down_off + (size_t) dlo * f.d_row, (uint64_t) (dhi - dlo) * f.d_row);
+        if (!f.sparse_down) add(g, blob + f.down_off + (size_t) dlo * f.d_row, (uint64_t) (dhi - dlo) * f.d_row);
     }
 }
 

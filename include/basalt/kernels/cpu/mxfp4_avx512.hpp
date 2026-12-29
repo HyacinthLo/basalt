@@ -33,11 +33,22 @@ bool mxfp4_sparse_down_fits(int n_embd, int n_ff) noexcept;
 /// (expert_layout.cpp): every build has it, AVX-512 or not.
 void mxfp4_permute_down_colmajor(uint8_t* down_blob, int n_embd, int n_ff);
 
+/// Precomputed active 32-column groups for one token chunk of mxfp4_{512,256}_sparse_down_rows.
+struct SparseDownPlan {
+    static constexpr int kMaxGroups = 16384 / 32;
+    int n_active = 0;
+    uint32_t masks[kMaxGroups];
+    int active_cg[kMaxGroups];
+};
+
+/// Builds one active-group mask plan per 6-token chunk of `ff[0..nt)` (up to `(nt + 5) / 6` entries).
+void mxfp4_512_sparse_down_plan(int n_ff, const float* const* ff, int nt, SparseDownPlan* plans);
+
 /// out[t][r] = sum_c w[r][c] * ff[t][c] in FP32 for rows [r0, r1) (multiples of 64) of a column-major W_down
 /// (mxfp4_permute_down_colmajor), reading only the columns where some token's ff[t][c] != 0. AVX-512 only
-/// (cpu_avx512_ok); at most 16384 columns.
+/// (cpu_avx512_novbmi_ok); at most 16384 columns. Reuses `plans` from mxfp4_512_sparse_down_plan when non-null.
 void mxfp4_512_sparse_down_rows(const uint8_t* w_colmajor, int n_embd, int n_ff, const float* const* ff, int nt,
-                                float* const* out, int r0, int r1);
+                                float* const* out, int r0, int r1, const SparseDownPlan* plans = nullptr);
 
 /// In-place clamped squared ReLU: ff[t][r] = (x <= 0 ? 0 : cap * tanh(x / cap))^2 for r in [r0, r1), preserving NaNs.
 void mxfp4_512_relu2_cap(float* const* ff, int nt, int r0, int r1, float cap) noexcept;

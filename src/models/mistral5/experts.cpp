@@ -490,6 +490,8 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     std::memset(p.h_tab, 0, 2 * tab_n * sizeof(unsigned long long));
     *p.bell = MoeBell{};
     tier.settle();
+    if (auto* pool = tier.pool(); pool && !pool->is_hybrid() && pool->groups() == 0)
+        pool->split_by_groups(platform::cpu_l3_groups(/*respect_affinity=*/true));
     if (!tier.peers().empty()) {
         std::string why;
         p.pd = PeerDirect::make(tier, g, m.batch_rows(), why);

@@ -44,6 +44,7 @@ void mxfp4_256_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* 
 // Each pass uses at most eight YMM group sums. Accumulators between groups live in L1.
 namespace {
 constexpr int kMaxGroups = kMaxN / 32;
+static_assert(kMaxGroups == SparseDownPlan::kMaxGroups);
 
 inline __m256 e8m0_half_8(const uint8_t* p) {
     const __m256i e = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*) p));
@@ -61,7 +62,7 @@ inline __m256 cvt8(__m128i wi8, int half) {
 }
 
 template <int NT>
-int active_groups(const float* const* ff, int n_groups, uint32_t* masks, int* active_cg) {
+void build_sparse_plan(int n_groups, const float* const* ff, SparseDownPlan& plan) {
     const __m256 z = _mm256_setzero_ps();
     int n_active = 0;
     for (int cg = 0; cg < n_groups; ++cg) {
@@ -72,29 +73,32 @@ int active_groups(const float* const* ff, int n_groups, uint32_t* masks, int* ac
                 mask |= (uint32_t) _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(fp + 8 * q), z, _CMP_NEQ_UQ)) << (8 * q);
         }
         if (mask != 0) {
-            masks[n_active] = mask;
-            active_cg[n_active] = cg;
+            plan.masks[n_active] = mask;
+            plan.active_cg[n_active] = cg;
             ++n_active;
         }
     }
-    return n_active;
+    plan.n_active = n_active;
 }
 
 template <int NT, int RP>
-void rows(const uint8_t* w, int n_embd, int n_ff, const float* const* ff, float* const* out, int r0, int r1) {
+void rows(const uint8_t* w, int n_embd, const float* const* ff, float* const* out, int r0, int r1,
+          const SparseDownPlan& plan) {
     static_assert(RP == 16 || RP == 32 || RP == 64);
     constexpr int V = RP / 8;
     static_assert(NT * V <= 8);
-    const int n_groups = n_ff / 32;
+    const int n_active = plan.n_active;
+    if (n_active == 0) {
+        for (int t = 0; t < NT; ++t) std::memset(out[t] + r0, 0, (size_t) (r1 - r0) * sizeof(float));
+        return;
+    }
+    const uint32_t* masks = plan.masks;
+    const int* active_cg = plan.active_cg;
     const size_t group_bytes = (size_t) n_embd * 17u;
     const size_t col_stride = (size_t) (n_embd >> 1);
     const __m128i values = _mm_loadu_si128((const __m128i*) kvalues_mxfp4);
     const __m128i m4b = _mm_set1_epi8(0x0f);
     const __m256 z = _mm256_setzero_ps();
-
-    uint32_t masks[kMaxGroups];
-    int active_cg[kMaxGroups];
-    const int n_active = active_groups<NT>(ff, n_groups, masks, active_cg);
 
     constexpr int kPfAhead = 2;
     for (int r_base = r0; r_base < r1; r_base += 64) {
@@ -181,15 +185,42 @@ void rows(const uint8_t* w, int n_embd, int n_ff, const float* const* ff, float*
 }
 }  // namespace
 
-void mxfp4_256_sparse_down_rows(const uint8_t* w_colmajor, int n_embd, int n_ff, const float* const* ff, int nt,
-                                float* const* out, int r0, int r1) {
-    if (nt <= 0 || r0 >= r1) return;
-    for (int t = 0; t < nt; t += 4) {
+void mxfp4_256_sparse_down_plan(int n_ff, const float* const* ff, int nt, SparseDownPlan* plans) {
+    if (nt <= 0 || n_ff <= 0 || plans == nullptr) return;
+    const int n_groups = n_ff / 32;
+    int chunk = 0;
+    for (int t = 0; t < nt; t += 4, ++chunk) {
         switch (nt - t) {
-            case 1: rows<1, 64>(w_colmajor, n_embd, n_ff, ff + t, out + t, r0, r1); break;
-            case 2: rows<2, 32>(w_colmajor, n_embd, n_ff, ff + t, out + t, r0, r1); break;
-            case 3: rows<3, 16>(w_colmajor, n_embd, n_ff, ff + t, out + t, r0, r1); break;
-            default: rows<4, 16>(w_colmajor, n_embd, n_ff, ff + t, out + t, r0, r1); break;
+            case 1: build_sparse_plan<1>(n_groups, ff + t, plans[chunk]); break;
+            case 2: build_sparse_plan<2>(n_groups, ff + t, plans[chunk]); break;
+            case 3: build_sparse_plan<3>(n_groups, ff + t, plans[chunk]); break;
+            default: build_sparse_plan<4>(n_groups, ff + t, plans[chunk]); break;
+        }
+    }
+}
+
+void mxfp4_256_sparse_down_rows(const uint8_t* w_colmajor, int n_embd, int n_ff, const float* const* ff, int nt,
+                                float* const* out, int r0, int r1, const SparseDownPlan* plans) {
+    if (nt <= 0 || r0 >= r1) return;
+    const int n_groups = n_ff / 32;
+    int chunk = 0;
+    for (int t = 0; t < nt; t += 4, ++chunk) {
+        SparseDownPlan local;
+        const SparseDownPlan* p = plans ? &plans[chunk] : &local;
+        const int rem = nt - t;
+        if (!plans) {
+            switch (rem) {
+                case 1: build_sparse_plan<1>(n_groups, ff + t, local); break;
+                case 2: build_sparse_plan<2>(n_groups, ff + t, local); break;
+                case 3: build_sparse_plan<3>(n_groups, ff + t, local); break;
+                default: build_sparse_plan<4>(n_groups, ff + t, local); break;
+            }
+        }
+        switch (rem) {
+            case 1: rows<1, 64>(w_colmajor, n_embd, ff + t, out + t, r0, r1, *p); break;
+            case 2: rows<2, 32>(w_colmajor, n_embd, ff + t, out + t, r0, r1, *p); break;
+            case 3: rows<3, 16>(w_colmajor, n_embd, ff + t, out + t, r0, r1, *p); break;
+            default: rows<4, 16>(w_colmajor, n_embd, ff + t, out + t, r0, r1, *p); break;
         }
     }
 }

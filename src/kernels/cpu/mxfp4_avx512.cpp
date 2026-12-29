@@ -387,6 +387,7 @@ void down_rows(const uint8_t* w0, size_t row_bytes, int n, const void* const* ac
 // reads only the columns some token in the batch needs, in FP32 (the h values are not quantized). A NaN h counts as
 // nonzero, so it reaches the outputs as it would in the dense rows.
 constexpr int kMaxGroups = kMaxN / 32;
+static_assert(kMaxGroups == SparseDownPlan::kMaxGroups);
 
 inline __m512 decode_e8m0_half_16(const uint8_t* p) {
     const __m512i e = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*) p));
@@ -398,17 +399,8 @@ inline __m512 decode_e8m0_half_16(const uint8_t* p) {
 }
 
 template <int NT>
-void sparse_down_128(const uint8_t* w, int n_embd, int n_ff, const float* const* ff, float* const* out,
-                     int r0, int r1) {
-    const int n_groups = n_ff / 32;
-    const size_t group_bytes = (size_t) n_embd * 17u;
-    const size_t col_stride = (size_t) (n_embd >> 1);
-    const __m512i values = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i*) kvalues_mxfp4));
-    const __m512i m4b = _mm512_set1_epi8(0x0f);
+void build_sparse_plan(int n_groups, const float* const* ff, SparseDownPlan& plan) {
     const __m512 z = _mm512_setzero_ps();
-
-    uint32_t masks[kMaxGroups];
-    int active_cg[kMaxGroups];
     int n_active = 0;
     for (int cg = 0; cg < n_groups; ++cg) {
         uint32_t mask = 0;
@@ -419,11 +411,29 @@ void sparse_down_128(const uint8_t* w, int n_embd, int n_ff, const float* const*
             mask |= m0 | (m1 << 16);
         }
         if (mask != 0) {
-            masks[n_active] = mask;
-            active_cg[n_active] = cg;
+            plan.masks[n_active] = mask;
+            plan.active_cg[n_active] = cg;
             ++n_active;
         }
     }
+    plan.n_active = n_active;
+}
+
+template <int NT>
+void sparse_down_128(const uint8_t* w, int n_embd, const float* const* ff, float* const* out, int r0, int r1,
+                     const SparseDownPlan& plan) {
+    const int n_active = plan.n_active;
+    if (n_active == 0) {
+        for (int t = 0; t < NT; ++t) std::memset(out[t] + r0, 0, (size_t) (r1 - r0) * sizeof(float));
+        return;
+    }
+    const uint32_t* masks = plan.masks;
+    const int* active_cg = plan.active_cg;
+    const size_t group_bytes = (size_t) n_embd * 17u;
+    const size_t col_stride = (size_t) (n_embd >> 1);
+    const __m512i values = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i*) kvalues_mxfp4));
+    const __m512i m4b = _mm512_set1_epi8(0x0f);
+    const __m512 z = _mm512_setzero_ps();
 
     constexpr int kPfAhead = 3;
     for (int r_base = r0; r_base < r1; r_base += 128) {
@@ -519,105 +529,130 @@ void sparse_down_128(const uint8_t* w, int n_embd, int n_ff, const float* const*
 }
 
 template <int NT>
-void sparse_down_64(const uint8_t* w, int n_embd, int n_ff, const float* const* ff, float* const* out,
-                    int r0, int r1) {
-    const int n_groups = n_ff / 32;
-    const size_t group_bytes = (size_t) n_embd * 17u;
-    const size_t col_stride = (size_t) (n_embd >> 1);
+void sparse_down_64_tile(const uint8_t* w, int n_embd, size_t group_bytes, size_t col_stride, const float* const* ff,
+                         const uint32_t* masks, const int* active_cg, int ai0, int ai1, int r_base, bool pf_cols,
+                         float acc_buf[NT][64], bool init_zero, float* const* out_dst) {
     const __m512i values = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i*) kvalues_mxfp4));
     const __m256i m4b = _mm256_set1_epi8(0x0f);
     const __m512 z = _mm512_setzero_ps();
+    const size_t ch_byte = (size_t) (r_base >> 6) * 32u;
 
-    uint32_t masks[kMaxGroups];
-    int active_cg[kMaxGroups];
-    int n_active = 0;
-    for (int cg = 0; cg < n_groups; ++cg) {
-        uint32_t mask = 0;
-        for (int t = 0; t < NT; ++t) {
-            const float* fp = ff[t] + cg * 32;
-            const uint32_t m0 = (uint32_t) _mm512_cmp_ps_mask(_mm512_loadu_ps(fp), z, _CMP_NEQ_UQ);
-            const uint32_t m1 = (uint32_t) _mm512_cmp_ps_mask(_mm512_loadu_ps(fp + 16), z, _CMP_NEQ_UQ);
-            mask |= m0 | (m1 << 16);
-        }
-        if (mask != 0) {
-            masks[n_active] = mask;
-            active_cg[n_active] = cg;
-            ++n_active;
-        }
+    __m512 acc[NT][4];
+    if (init_zero) {
+        for (int t = 0; t < NT; ++t)
+            for (int k = 0; k < 4; ++k) acc[t][k] = z;
+    } else {
+        for (int t = 0; t < NT; ++t)
+            for (int k = 0; k < 4; ++k) acc[t][k] = _mm512_load_ps(acc_buf[t] + k * 16);
     }
 
     constexpr int kPfAhead = 2;
-    for (int r_base = r0; r_base < r1; r_base += 64) {
-        const size_t ch_byte = (size_t) (r_base >> 6) * 32u;
-        __m512 acc[NT][4];
+    const auto pf_group = [&](int idx) {
+        const uint8_t* pg = w + (size_t) active_cg[idx] * group_bytes;
+        _mm_prefetch((const char*) (pg + (size_t) r_base), _MM_HINT_T0);
+        if (!pf_cols) return;
+        const uint8_t* pcols = pg + (size_t) n_embd + ch_byte;
+        uint32_t pm = masks[idx];
+        while (pm) {
+            const int pj = std::countr_zero(pm);
+            pm &= pm - 1;
+            _mm_prefetch((const char*) (pcols + (size_t) pj * col_stride), _MM_HINT_T0);
+        }
+    };
+    const int prime = ai0 + kPfAhead < ai1 ? ai0 + kPfAhead : ai1;
+    for (int pi = ai0; pi < prime; ++pi) pf_group(pi);
+
+    for (int ai = ai0; ai < ai1; ++ai) {
+        if (ai + kPfAhead < ai1) pf_group(ai + kPfAhead);
+        const int cg = active_cg[ai];
+        uint32_t mask = masks[ai];
+
+        const uint8_t* g_ptr = w + (size_t) cg * group_bytes;
+        const uint8_t* cols = g_ptr + (size_t) n_embd + ch_byte;
+        __m512 g[NT][4];
         for (int t = 0; t < NT; ++t)
-            for (int k = 0; k < 4; ++k) acc[t][k] = z;
+            for (int k = 0; k < 4; ++k) g[t][k] = z;
 
-        const auto pf_group = [&](int idx) {
-            const uint8_t* pg = w + (size_t) active_cg[idx] * group_bytes;
-            _mm_prefetch((const char*) (pg + (size_t) r_base), _MM_HINT_T0);
-            const uint8_t* pcols = pg + (size_t) n_embd + ch_byte;
-            uint32_t pm = masks[idx];
-            while (pm) {
-                const int pj = std::countr_zero(pm);
-                pm &= pm - 1;
-                _mm_prefetch((const char*) (pcols + (size_t) pj * col_stride), _MM_HINT_T0);
-            }
-        };
-        const int prime = n_active < kPfAhead ? n_active : kPfAhead;
-        for (int pi = 0; pi < prime; ++pi) pf_group(pi);
+        while (mask) {
+            const int j = std::countr_zero(mask);
+            mask &= mask - 1;
+            const __m256i q = _mm256_loadu_si256((const __m256i*) (cols + (size_t) j * col_stride));
+            const __m256i lo = _mm256_and_si256(q, m4b);
+            const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(q, 4), m4b);
+            const __m512i codes = _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
+            const __m512i w_i8 = _mm512_shuffle_epi8(values, codes);
 
-        for (int ai = 0; ai < n_active; ++ai) {
-            if (ai + kPfAhead < n_active) pf_group(ai + kPfAhead);
-            const int cg = active_cg[ai];
-            uint32_t mask = masks[ai];
+            const __m512 w0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_castsi512_si128(w_i8)));
+            const __m512 w1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_i8, 1)));
+            const __m512 w2 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_i8, 2)));
+            const __m512 w3 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_i8, 3)));
 
-            const uint8_t* g_ptr = w + (size_t) cg * group_bytes;
-            const uint8_t* cols = g_ptr + (size_t) n_embd + ch_byte;
-            __m512 g[NT][4];
-            for (int t = 0; t < NT; ++t)
-                for (int k = 0; k < 4; ++k) g[t][k] = z;
-
-            while (mask) {
-                const int j = std::countr_zero(mask);
-                mask &= mask - 1;
-                const __m256i q = _mm256_loadu_si256((const __m256i*) (cols + (size_t) j * col_stride));
-                const __m256i lo = _mm256_and_si256(q, m4b);
-                const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(q, 4), m4b);
-                const __m512i codes = _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
-                const __m512i w_i8 = _mm512_shuffle_epi8(values, codes);
-
-                const __m512 w0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_castsi512_si128(w_i8)));
-                const __m512 w1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_i8, 1)));
-                const __m512 w2 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_i8, 2)));
-                const __m512 w3 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_i8, 3)));
-
-                const int col = cg * 32 + j;
-                for (int t = 0; t < NT; ++t) {
-                    const __m512 a = _mm512_set1_ps(ff[t][col]);
-                    g[t][0] = _mm512_fmadd_ps(w0, a, g[t][0]);
-                    g[t][1] = _mm512_fmadd_ps(w1, a, g[t][1]);
-                    g[t][2] = _mm512_fmadd_ps(w2, a, g[t][2]);
-                    g[t][3] = _mm512_fmadd_ps(w3, a, g[t][3]);
-                }
-            }
-
-            const uint8_t* sc = g_ptr + (size_t) r_base;
-            const __m512 s0 = decode_e8m0_half_16(sc + 0);
-            const __m512 s1 = decode_e8m0_half_16(sc + 16);
-            const __m512 s2 = decode_e8m0_half_16(sc + 32);
-            const __m512 s3 = decode_e8m0_half_16(sc + 48);
+            const int col = cg * 32 + j;
             for (int t = 0; t < NT; ++t) {
-                acc[t][0] = _mm512_fmadd_ps(g[t][0], s0, acc[t][0]);
-                acc[t][1] = _mm512_fmadd_ps(g[t][1], s1, acc[t][1]);
-                acc[t][2] = _mm512_fmadd_ps(g[t][2], s2, acc[t][2]);
-                acc[t][3] = _mm512_fmadd_ps(g[t][3], s3, acc[t][3]);
+                const __m512 a = _mm512_set1_ps(ff[t][col]);
+                g[t][0] = _mm512_fmadd_ps(w0, a, g[t][0]);
+                g[t][1] = _mm512_fmadd_ps(w1, a, g[t][1]);
+                g[t][2] = _mm512_fmadd_ps(w2, a, g[t][2]);
+                g[t][3] = _mm512_fmadd_ps(w3, a, g[t][3]);
             }
         }
 
+        const uint8_t* sc = g_ptr + (size_t) r_base;
+        const __m512 s0 = decode_e8m0_half_16(sc + 0);
+        const __m512 s1 = decode_e8m0_half_16(sc + 16);
+        const __m512 s2 = decode_e8m0_half_16(sc + 32);
+        const __m512 s3 = decode_e8m0_half_16(sc + 48);
         for (int t = 0; t < NT; ++t) {
-            float* dst = out[t] + r_base;
+            acc[t][0] = _mm512_fmadd_ps(g[t][0], s0, acc[t][0]);
+            acc[t][1] = _mm512_fmadd_ps(g[t][1], s1, acc[t][1]);
+            acc[t][2] = _mm512_fmadd_ps(g[t][2], s2, acc[t][2]);
+            acc[t][3] = _mm512_fmadd_ps(g[t][3], s3, acc[t][3]);
+        }
+    }
+
+    if (out_dst != nullptr) {
+        for (int t = 0; t < NT; ++t) {
+            float* dst = out_dst[t] + r_base;
             for (int k = 0; k < 4; ++k) _mm512_storeu_ps(dst + k * 16, acc[t][k]);
+        }
+    } else {
+        for (int t = 0; t < NT; ++t)
+            for (int k = 0; k < 4; ++k) _mm512_store_ps(acc_buf[t] + k * 16, acc[t][k]);
+    }
+}
+
+template <int NT>
+void sparse_down_64(const uint8_t* w, int n_embd, const float* const* ff, float* const* out, int r0, int r1,
+                    const SparseDownPlan& plan) {
+    const int n_active = plan.n_active;
+    if (n_active == 0) {
+        for (int t = 0; t < NT; ++t) std::memset(out[t] + r0, 0, (size_t) (r1 - r0) * sizeof(float));
+        return;
+    }
+    const size_t group_bytes = (size_t) n_embd * 17u;
+    const size_t col_stride = (size_t) (n_embd >> 1);
+    // Two adjacent 64-row halves of a 128-row aligned pair share each 64-byte column cache line (bytes [0..31] and
+    // [32..63]). Blocking active groups keeps the tile's lines hot in L1D across both halves without changing FMA order.
+    constexpr int kTileGroups = 24;
+    for (int r_base = r0; r_base < r1;) {
+        if ((r_base & 127) == 0 && r_base + 128 <= r1 && n_active > kTileGroups) {
+            alignas(64) float acc0[NT][64];
+            alignas(64) float acc1[NT][64];
+            for (int ai0 = 0; ai0 < n_active; ai0 += kTileGroups) {
+                const int ai1 = ai0 + kTileGroups < n_active ? ai0 + kTileGroups : n_active;
+                const bool first = ai0 == 0;
+                float* const* dst = ai1 == n_active ? out : nullptr;
+                sparse_down_64_tile<NT>(w, n_embd, group_bytes, col_stride, ff, plan.masks, plan.active_cg, ai0, ai1,
+                                        r_base, true, acc0, first, dst);
+                sparse_down_64_tile<NT>(w, n_embd, group_bytes, col_stride, ff, plan.masks, plan.active_cg, ai0, ai1,
+                                        r_base + 64, false, acc1, first, dst);
+            }
+            r_base += 128;
+        } else {
+            alignas(64) float scratch[NT][64];
+            sparse_down_64_tile<NT>(w, n_embd, group_bytes, col_stride, ff, plan.masks, plan.active_cg, 0, n_active,
+                                    r_base, true, scratch, true, out);
+            r_base += 64;
         }
     }
 }
@@ -669,27 +704,60 @@ void mxfp4_512_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* 
     }
 }
 
+void mxfp4_512_sparse_down_plan(int n_ff, const float* const* ff, int nt, SparseDownPlan* plans) {
+    if (nt <= 0 || n_ff <= 0 || plans == nullptr) return;
+    constexpr int kSparseMaxT = 6;
+    const int n_groups = n_ff / 32;
+    int chunk = 0;
+    for (int t0 = 0; t0 < nt; t0 += kSparseMaxT, ++chunk) {
+        const int k = nt - t0 < kSparseMaxT ? nt - t0 : kSparseMaxT;
+        const float* const* f = ff + t0;
+        switch (k) {
+            case 1: build_sparse_plan<1>(n_groups, f, plans[chunk]); break;
+            case 2: build_sparse_plan<2>(n_groups, f, plans[chunk]); break;
+            case 3: build_sparse_plan<3>(n_groups, f, plans[chunk]); break;
+            case 4: build_sparse_plan<4>(n_groups, f, plans[chunk]); break;
+            case 5: build_sparse_plan<5>(n_groups, f, plans[chunk]); break;
+            default: build_sparse_plan<6>(n_groups, f, plans[chunk]); break;
+        }
+    }
+}
+
 void mxfp4_512_sparse_down_rows(const uint8_t* w_colmajor, int n_embd, int n_ff, const float* const* ff, int nt,
-                                float* const* out, int r0, int r1) {
+                                float* const* out, int r0, int r1, const SparseDownPlan* plans) {
     if (nt <= 0 || r0 >= r1) return;
     constexpr int kSparseMaxT = 6;
+    const int n_groups = n_ff / 32;
     const bool align128 = ((r1 - r0) % 128) == 0 && (r0 % 128) == 0;
-    for (int t0 = 0; t0 < nt; t0 += kSparseMaxT) {
+    int chunk = 0;
+    for (int t0 = 0; t0 < nt; t0 += kSparseMaxT, ++chunk) {
         const int k = nt - t0 < kSparseMaxT ? nt - t0 : kSparseMaxT;
         const float* const* f = ff + t0;
         float* const* o = out + t0;
+        SparseDownPlan local;
+        const SparseDownPlan* p = plans ? &plans[chunk] : &local;
+        if (!plans) {
+            switch (k) {
+                case 1: build_sparse_plan<1>(n_groups, f, local); break;
+                case 2: build_sparse_plan<2>(n_groups, f, local); break;
+                case 3: build_sparse_plan<3>(n_groups, f, local); break;
+                case 4: build_sparse_plan<4>(n_groups, f, local); break;
+                case 5: build_sparse_plan<5>(n_groups, f, local); break;
+                default: build_sparse_plan<6>(n_groups, f, local); break;
+            }
+        }
         if (align128 && k == 1) {
-            sparse_down_128<1>(w_colmajor, n_embd, n_ff, f, o, r0, r1);
+            sparse_down_128<1>(w_colmajor, n_embd, f, o, r0, r1, *p);
         } else if (align128 && k == 2) {
-            sparse_down_128<2>(w_colmajor, n_embd, n_ff, f, o, r0, r1);
+            sparse_down_128<2>(w_colmajor, n_embd, f, o, r0, r1, *p);
         } else {
             switch (k) {
-                case 1: sparse_down_64<1>(w_colmajor, n_embd, n_ff, f, o, r0, r1); break;
-                case 2: sparse_down_64<2>(w_colmajor, n_embd, n_ff, f, o, r0, r1); break;
-                case 3: sparse_down_64<3>(w_colmajor, n_embd, n_ff, f, o, r0, r1); break;
-                case 4: sparse_down_64<4>(w_colmajor, n_embd, n_ff, f, o, r0, r1); break;
-                case 5: sparse_down_64<5>(w_colmajor, n_embd, n_ff, f, o, r0, r1); break;
-                default: sparse_down_64<6>(w_colmajor, n_embd, n_ff, f, o, r0, r1); break;
+                case 1: sparse_down_64<1>(w_colmajor, n_embd, f, o, r0, r1, *p); break;
+                case 2: sparse_down_64<2>(w_colmajor, n_embd, f, o, r0, r1, *p); break;
+                case 3: sparse_down_64<3>(w_colmajor, n_embd, f, o, r0, r1, *p); break;
+                case 4: sparse_down_64<4>(w_colmajor, n_embd, f, o, r0, r1, *p); break;
+                case 5: sparse_down_64<5>(w_colmajor, n_embd, f, o, r0, r1, *p); break;
+                default: sparse_down_64<6>(w_colmajor, n_embd, f, o, r0, r1, *p); break;
             }
         }
     }
