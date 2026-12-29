@@ -1,16 +1,15 @@
-"""A mistral5 pack (Mistral 5 Nano: GDP linear attention, SDSA sparse MQA, wide residual, shortcut latent MXFP4 MoE,
-an MTP block and a Pixtral vision tower) straight from Mistral's consolidated release (`consolidated-*.safetensors`,
-`params.json`, `tekken.json`), for tools/convert/convert.py.
+"""A mistral5 pack (Mistral 5 Nano and Flash: GDP linear attention, SDSA sparse MQA, wide residual, shortcut latent
+MXFP4 MoE, an MTP block and a Pixtral vision tower) straight from Mistral's consolidated release
+(`consolidated-*.safetensors`, `params.json`, `tekken.json`), for tools/convert/convert.py.
 
   experts             per MoE layer (and the MTP block's, last), n_expert blobs of [w1 (up) | w2 (down)] packed
                       bit-exact as ggml MXFP4 (type 39) from the release's E2M1 nibbles and UE8M0 scales
   experts.layout      one `layer 39 39 offset blob_bytes` line per expert layer (the MTP block's is layer n_moe)
   gguf                every other tensor under Basalt's mistral5 names:
-                        - projections the release stores with block-32 power-of-two scales (SDSA, shared experts,
-                          dense MLP, indexer q, MTP input projection): MXFP8 (type 46) with those scales, one rounding
-                          from BF16
-                        - GDP projections and the output head: MXFP8 with the smallest power-of-two scale per 32
-                          values, one rounding from BF16
+                        - projections the release stores with block-32 power-of-two scales (BF16 + F32 qscale_weight,
+                          or native F8_E4M3 + U8 E8M0 qscale_weight): MXFP8 (type 46) with those scales
+                        - plain BF16 projections (GDP projections, output head, and BF16 Flash projections): MXFP8 with
+                          the smallest power-of-two scale per 32 values, one rounding from BF16
                         - routers, latent projections, GDP decay/beta, indexer k and head weights, token embedding,
                           vision tower: BF16 as stored
                         - norms, convolutions, decays, residual logits, router biases: F32
@@ -46,7 +45,7 @@ from model_file import TENSOR_ALIGN, Stream  # noqa: E402
 
 ARCH = "mistral5"
 MXFP4, MXFP8 = 39, 46
-ITEM_BYTES = {"BF16": 2, "F32": 4, "U8": 1}
+ITEM_BYTES = {"BF16": 2, "F32": 4, "U8": 1, "F8_E4M3": 1}
 TYPE_ID = {"F32": 0, "BF16": 30, "MXFP4": 39, "MXFP8": 46}
 EXPERTS_PER_JOB = 16
 ROWS_PER_JOB = 2048

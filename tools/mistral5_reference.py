@@ -1,4 +1,4 @@
-"""PyTorch (CPU, float32) reference forward of Mistral 5 Nano: the parity oracle for the engine's mistral5 port.
+"""PyTorch (CPU, float32) reference forward of Mistral 5 (Nano and Flash): the parity oracle for the engine's mistral5 port.
 
 The formulas are those of Mistral's reference implementation (github.com/mistral/Mistral5-NemoChonk-Preview, Apache-2.0 code; the weights have their own license,
 vllm/models/mistral/mistral_large5 and vllm/model_executor/models/pixtral.py), written as plain torch ops: wide
@@ -173,11 +173,21 @@ class CheckpointWeights(PackWeights):
         _, srcs, rows, cols, own = fn
         parts = []
         for s in srcs:
+            _, _, dt, shape, _ = self.ck.t[s]
+            if dt == "F8_E4M3":
+                raw = np.frombuffer(self.ck.raw(s), dtype=np.uint8).reshape(shape)
+                sc_raw = np.frombuffer(self.ck.raw(s.replace(".weight", ".qscale_weight")), dtype=np.uint8).reshape(
+                    shape[0], shape[1] // 32)
+                codes = E4M3[torch.from_numpy(raw.copy()).to(torch.int64)].reshape(shape[0], shape[1] // 32, 32)
+                sc = torch.pow(2.0, torch.from_numpy(sc_raw.copy()).to(torch.int32).to(torch.float32) - 127)
+                parts.append((codes * sc[..., None]).reshape(shape))
+                continue
             w = torch.from_numpy(self.ck.values(s))
-            if own:
+            qscale = s.replace(".weight", ".qscale_weight")
+            if own or qscale not in self.ck.t:
                 parts.append(w)
                 continue
-            sc = torch.from_numpy(self.ck.values(s.replace(".weight", ".qscale_weight")))
+            sc = torch.from_numpy(self.ck.values(qscale))
             q = fp8_round((w.reshape(w.shape[0], -1, 32) / sc[..., None]).reshape(w.shape))
             parts.append((q.reshape(w.shape[0], -1, 32) * sc[..., None]).reshape(w.shape))
         return torch.cat(parts, 0)
@@ -203,6 +213,8 @@ class Config:
         self.gv = kv[A + "gdp.value_length"]
         self.gn = kv[A + "gdp.householder_count"]
         self.gconv = kv[A + "gdp.conv_kernel"]
+        lb = kv.get(A + "gdp.decay_lower_bound")
+        self.decay_lower_bound = float(lb) if lb is not None else None
         self.streams = kv[A + "residual.stream_count"]
         self.max_forget = kv[A + "residual.max_forget"]
         self.n_expert = kv[A + "expert_count"]
@@ -210,6 +222,7 @@ class Config:
         self.ff_exp = kv[A + "expert_feed_forward_length"]
         self.latent = kv[A + "expert_latent_length"]
         self.routed_scale = kv[A + "expert_weights_scale"]
+        self.router_bias_space = kv.get(A + "router_bias_space", "score")
         self.cap = kv[A + "activation_clamp"]
         self.vocab = kv[A + "vocab_size"]
         self.mtp_depth = kv.get(A + "nextn_depth", 0)
@@ -297,6 +310,8 @@ class Reference:
         q = q * torch.rsqrt(q.square().sum(-1, keepdim=True) + 1e-6)
         k = k * torch.rsqrt(k.square().sum(-1, keepdim=True) + 1e-6)
         g = -torch.exp(self.t(b + "gdp_a_log")) * F.softplus(a + self.t(b + "gdp_dt_bias"))
+        if c.decay_lower_bound is not None:
+            g = g.clamp(min=c.decay_lower_bound)
         bs = torch.sigmoid(beta.reshape(T, c.gh, c.gn))
         S = cache.state.get(L)
         if S is None:
@@ -363,7 +378,8 @@ class Reference:
         c = self.c
         logits = x_in @ self.t(b + "moe_router").T
         scores = torch.sigmoid(logits)
-        ids = torch.topk(scores + self.t(b + "moe_router_bias"), c.top_k, dim=-1).indices
+        key = logits if c.router_bias_space == "logit" else scores
+        ids = torch.topk(key + self.t(b + "moe_router_bias"), c.top_k, dim=-1).indices
         wts = scores.gather(1, ids)
         wts = wts / wts.sum(-1, keepdim=True) * c.routed_scale
         lat = x_in @ self.t(b + "moe_lat_down").T
@@ -421,11 +437,13 @@ class Reference:
         e = rms(self.w.embed_rows(tok_ids), self.t(b + "enorm"), c.eps)
         h = rms(hidden, self.t(b + "hnorm"), c.eps)
         x = torch.cat([e, h], -1) @ self.t(b + "eh_proj").T
-        routed_in = rms(x, self.t(b + "moe_norm"), c.eps)
+        shortcut = self.w.has(b + "moe_norm")
+        routed_in = rms(x, self.t(b + "moe_norm"), c.eps) if shortcut else None
         a = self.sdsa(b, rms(x, self.t(b + "attn_norm"), c.eps), cache, "mtp", kv_fp8=False)
         res = x + a
-        shared = self.mlp(rms(res, self.t(b + "ffn_norm"), c.eps), b + "shexp_up", b + "shexp_down")
-        routed, _ = self.routed(b, c.n_moe, routed_in)
+        ffn_in = rms(res, self.t(b + "ffn_norm"), c.eps)
+        shared = self.mlp(ffn_in, b + "shexp_up", b + "shexp_down")
+        routed, _ = self.routed(b, c.n_moe, routed_in if shortcut else ffn_in)
         h2 = rms(routed + shared + res, self.t(b + "norm"), c.eps)
         return h2 @ self.t("output").T, h2
 

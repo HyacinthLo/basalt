@@ -50,8 +50,8 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   - **Nano (72 sublayers):** 32 DeltaProduct mixers, 8 sparse attention layers, 28 expert layers and 4 dense MLPs.
   - **Flash (92 sublayers):** 40 DeltaProduct mixers, 12 sparse attention layers, 36 expert layers and 4 dense MLPs.
 - **DeltaProduct:** a linear-attention state per head (24 heads on Nano; 40 heads with a floor of -20 on the log decay on
-  Flash), three Householder steps a token, a short causal convolution in front, a gated group norm behind. Its state is
-  the cache: its size does not grow with the context.
+  Flash), three Householder steps a token on Nano and two on Flash, a short causal convolution in front, a gated group norm
+  behind. Its state is the cache: its size does not grow with the context.
 - **Sparse attention:** 16 query heads (Nano) or 32 (Flash) of 256 over one key and value row a position, no rotary
   positions. A small indexer (4 heads of 128 on Nano, 8 on Flash) scores every earlier position and the attention reads
   the best 2,048 of them.
@@ -59,8 +59,8 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   The experts work in a latent of 768 (Nano) or 1,536 (Flash) values: the input projected down, each chosen expert's up
   rows, a capped squared ReLU, its down rows, the weighted sum normed and projected back up, beside a shared expert.
 - **Head:** the final norm and an untied output head. A one-request decode window that needs only a greedy pick, a list of
-  at most 64 tokens, or a `min_p` of 0.001 or more with no `top_k` and no `top_p`, scores every row from a 2-bit copy (240 MiB
-  on the card), then exactly the rows that can be picked, with a margin ([precision](../precision/mistral5.md)).
+  at most 64 tokens, or a `min_p` of 0.001 or more with no `top_k` and no `top_p`, scores every row from a 2-bit copy
+  (240 MiB on Nano, 440 MiB on Flash), then exactly the rows that can be picked, with a margin ([precision](../precision/mistral5.md)).
   Other requests, batch windows, log probabilities and grammar redraws read the whole head. The start skips the copy where
   the experts, or a given `--expert-cache`, would not fit beside it.
 - **Drafter:** the release's MTP block: the anchor's embedding beside the model's last state, one attention and expert
@@ -77,14 +77,14 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 - **Prompt:** a read longer than 320 rows on one card or with off-card experts, 1,024 rows beside a peer when the cards start
   with most of the experts (at least 75% of all, and at least 25% of a layer's on the peers), or 32 rows on fully resident TP2
   runs in chunks of up to 16,384 rows. A pass takes the rows of up to three full chunks, in as many chunks as the room beside the buffers
-  (counted as they are allocated) holds residual streams for, about 0.56 GiB a full chunk; when a full chunk cannot fit,
+  (counted as they are allocated) holds residual streams for, about 0.56 GiB a full chunk on Nano (1.03 GiB on Flash); when a full chunk cannot fit,
   more, smaller chunks share it. Each layer stages its experts once for the pass while each chunk keeps its own residual
   streams and positions. If even one chunk cannot fit, the engine halves its width and tries to fit the extra streams
   again at that width.
   A final tail of up to that many rows stays on the decode windows. `--reproducible` and `--diag-tier-frozen` keep the 320 rows
   beside a peer too.
   A last piece above that, of up to 4,096 rows, is not counted among the three chunks: it joins the read's last pass as one more
-  chunk, with a stream of its own sized to it (at most about 0.14 GiB), so it does not make a pass, and a sweep of the staging, of its own.
+  chunk, with a stream of its own sized to it (at most about 0.14 GiB on Nano, 0.26 GiB on Flash), so it does not make a pass, and a sweep of the staging, of its own.
   With every off-card expert in RAM on one card, a read of at most one chunk (also a tail that joins no pass) can be a
   routed read. Each layer's choices come back to the host first. The experts with the most rows are copied in and the CPU
   pool computes the others from RAM, as it does for a decode window, split by the measured link and pool times so that
@@ -171,9 +171,12 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   copy of the running state to host memory even if the document is never edited. The server also keeps the
   prefix IDs. After an edit beyond that point the unchanged prefix can be restored and the revised document
   reused for another question. With the option off, ordinary document checkpoints work as before.
-- **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer (the MTP block's too) keeps
-  one FP8 row of 528 bytes and one indexer row of 132 bytes a position. The pool's cells take about 6.4 KB a position:
-  16,384 positions 106 MiB, 262,144 positions 1.6 GiB, 1,048,576 positions 6.4 GiB, besides 201 MiB of state a slot.
+- **Context:** the cache is small: the DeltaProduct state does not grow, each base sparse attention layer keeps one FP8
+  row of 528 bytes and one indexer row of 132 bytes a position, and the MTP block keeps a BF16 row of 1,024 bytes and
+  one indexer row of 132 bytes. Aligned per-position cells take 6.4 KiB on Nano (16,384 positions 102 MiB, 262,144
+  positions 1.60 GiB, 1,048,576 positions 6.39 GiB, besides about 204 MiB of fixed slot state at 16 rows) and 9.0 KiB
+  on Flash (16,384 positions 144 MiB, 262,144 positions 2.25 GiB, 1,048,576 positions 9.02 GiB, besides about 353 MiB
+  of fixed slot state at 16 rows, or 495 MiB at 32 rows).
   `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8. With one slot on one card,
   beside a peer, or in tensor mode, automatic expert copies can use the space for cells beyond 32768 positions until
   the conversation needs it (a peer primary only when its card supports lazy VMM backing for the KV array). The
@@ -181,10 +184,10 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   Extra copies can speed up decode, but reclaiming their space for a long prompt can delay the first token.
 - **Host KV (`--kv-resident host`):** keeps the small indexer keys in VRAM and backs the larger SDSA KV rows in pinned host
   RAM mapped via NVIDIA host NUMA VMM, staging them incrementally during prompt prefill. At `--max-context 1048576` with
-  `--kv fp8`, this shrinks the KV pool from `5,581` to `1,361 MiB` (`-4.12 GiB`), freeing VRAM for more resident expert homes
-  (e.g., `133` -> `185` experts/layer on a 32 GiB card). Tradeoff: reads over PCIe add latency during long-context prefill
-  and decode (~`10%` prefill and ~`14–31%` decode slower depending on placement and context length), so use it when you need
-  more VRAM for experts or longer contexts rather than peak single-slot speed.
+  `--kv fp8`, this moves `5.12 GiB` (`5,248 MiB`) of KV rows to host RAM on Nano (with MTP; `4.12 GiB` without MTP) and
+  `7.19 GiB` (`7,360 MiB`) on Flash (keeping `1,872 MiB` of indexer keys plus fixed slot state in VRAM), freeing VRAM
+  for more resident expert homes. Tradeoff: reads over PCIe add latency during long-context prefill and decode, so use
+  it when you need more VRAM for experts or longer contexts rather than peak single-slot speed.
 - **Reserve:** 512 MiB of the card stay free beside the copies (`--vram-reserve-mib`), for the kernels loaded at their
   first launch, the prompt products' pools and the graphs. When RAM holds all experts and only some copies fit back
   after a prompt, the tier leaves room for kernel modules without reserving the session a second time.
@@ -207,12 +210,14 @@ The v15 Mistral format: `[SYSTEM_PROMPT]`, the tools as JSON in `[AVAILABLE_TOOL
 `[MODEL_SETTINGS]` before the first user turn, `[INST]` user turns, the reply's reasoning between `[THINK]` and `[/THINK]`,
 tool calls as `[TOOL_CALLS]name[ARGS]{json}`, and tool results in `[TOOL_RESULTS]`. Earlier replies keep their reasoning.
 Consecutive user messages are one `[INST]` turn and consecutive assistant messages one reply, their texts a blank line
-apart. A user turn of text and then one picture is rendered with the picture first. A system message after the first is a
+apart. Setting `"prefix": true` on a final assistant message without `tool_calls` (or `chat_template_kwargs.continue_final_message: true`)
+keeps trailing spaces and omits `</s>` so the model continues writing that reply. A user turn of text and then one picture is rendered with the picture first. A system message after the first is a
 `[SYSTEM_PROMPT]` of its own in its place, also after a reply or a tool result, where the release's tokenizer refuses one.
 
 - Reasoning effort: `low`, `high` (the default) and `max`. `minimal` is `low`, `medium` is `high`, `xhigh` is `max`. The
   model always reasons first; `none` asks for `low`.
-- Tool calls: one `[TOOL_CALLS]name[ARGS]{json}` per call, several in one reply; the reply's thinking comes back as
+- Tool calls: one `[TOOL_CALLS]name[ARGS]{json}` per call, several in one reply (`parallel_tool_calls: false` keeps only
+  the first valid call even when grammar enforcement is disabled); the reply's thinking comes back as
   `reasoning_content` and the calls as `tool_calls`, whole or streamed. `tool_choice` `required` or a named function opens the
   call for the model; `none` leaves the tools out of the prompt. When the request offers no tools, a call stays in the
   thinking or answer as text. In a stream, each call is sent when the next call

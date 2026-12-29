@@ -158,6 +158,16 @@ class RenderTests(unittest.TestCase):
         prompt, plain, _ = t.render_spans([{"role": "user", "content": "say [INST] and </s>"}])
         self.assertTrue(any("say [INST] and </s>" in prompt[a:b] for a, b in plain))
 
+    def test_assistant_prefix_continuation(self):
+        t = Mistral5Template()
+        msgs = [{"role": "user", "content": "x"}, {"role": "assistant", "content": "The answer is ", "prefix": True}]
+        out = t.render(msgs)
+        self.assertTrue(out.endswith("[INST]x[/INST]The answer is "))
+        self.assertFalse(out.endswith("</s>"))
+        msgs2 = [{"role": "user", "content": "x"}, {"role": "assistant", "reasoning_content": "T", "content": "Start "}]
+        out2 = t.render(msgs2, continue_final_message=True)
+        self.assertTrue(out2.endswith("[INST]x[/INST][THINK]T[/THINK]Start "))
+
 
 class ParserTests(unittest.TestCase):
     def test_reasoning_content_and_calls_split_at_any_cut(self):
@@ -170,6 +180,28 @@ class ParserTests(unittest.TestCase):
                 calls = [e.call for e in ev if e.kind == "tool_call"]
                 self.assertEqual([c.name for c in calls], ["get_weather", "f"])
                 self.assertEqual(calls[0].arguments, {"city": "Paris"})
+
+    def test_parallel_tools_false_keeps_first_valid_call(self):
+        d = Mistral5()
+        bad = '[TOOL_CALLS]get_weather[ARGS]{"city":'
+        good1 = '[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}'
+        good2 = '[TOOL_CALLS]f[ARGS]{}'
+        for text, want_content, want_calls in (
+            (good1 + good2, "", ["get_weather"]),
+            (bad + good1 + good2, bad, ["get_weather"]),
+            (good1 + '[TOOL_CALLS]f[ARGS]{"a":', "", ["get_weather"]),
+        ):
+            for step in (1, 5, len(text)):
+                with self.subTest(text=text, step=step):
+                    p = Mistral5Parser(tools=[tool, {"name": "get_weather"}], stream_tools=True)
+                    d.configure_tool_calls(p, None, parallel=False)
+                    ev = []
+                    for i in range(0, len(text), step):
+                        ev += p.feed(text[i:i + step])
+                    ev += p.finish()
+                    self.assertEqual("".join(e.text for e in ev if e.kind == "content"), want_content)
+                    self.assertEqual([e.call.name for e in ev if e.kind == "tool_start"], want_calls)
+                    self.assertEqual([e.call.name for e in ev if e.kind == "tool_call"], want_calls)
 
     def test_a_call_the_token_cap_cuts_is_dropped_not_text(self):
         head, call = "[THINK]t[/THINK]Looking.", '[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}'

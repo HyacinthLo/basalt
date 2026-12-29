@@ -608,5 +608,50 @@ class Prompt(unittest.TestCase):
         self.assertLess(out.index("[MODEL_SETTINGS]"), out.index("[INST]"))
 
 
+class ContinuationAndSingleCall(Base):
+    def service(self, *scripts):
+        svc = super().service(*scripts)
+        svc.grammar = svc.grammar_engine = False
+        return svc
+
+    def test_parallel_tool_calls_false_enforced_without_grammar(self):
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                self.serve(TWO)
+                body = {"messages": Replies.MSG, "tools": TOOLS, "parallel_tool_calls": False}
+                if stream:
+                    reasoning, content, calls, finish = self.streamed(body)
+                    self.assertEqual((reasoning, content, finish), ("The user wants the weather.", "", "tool_calls"))
+                    self.assertEqual([(n, json.loads(a)) for n, a in calls], [("get_weather", {"city": "Paris"})])
+                else:
+                    c = self.post(body)["choices"][0]
+                    self.assertEqual(c["finish_reason"], "tool_calls")
+                    self.assertFalse(c["message"].get("content"))
+                    self.assertEqual(
+                        [(tc["function"]["name"], json.loads(tc["function"]["arguments"])) for tc in c["message"]["tool_calls"]],
+                        [("get_weather", {"city": "Paris"})],
+                    )
+
+    def test_assistant_prefix_continuation_via_http(self):
+        self.serve("42.")
+        msgs = [{"role": "user", "content": "Answer?"},
+                {"role": "assistant", "content": "The answer is ", "prefix": True}]
+        out = self.post({"messages": msgs, "chat_template_kwargs": {"enable_thinking": False}}, path="/apply-template")["prompt"]
+        self.assertTrue(out.endswith("[INST]Answer?[/INST]The answer is "))
+        self.assertFalse(out.endswith(EOS))
+        c = self.post({"messages": msgs})["choices"][0]
+        self.assertEqual(c["message"]["content"], "42.")
+        self.assertTrue(self.prompt().endswith("[INST]Answer?[/INST]The answer is "))
+        for bad in (
+            [{"role": "user", "content": "x", "prefix": True}],
+            [{"role": "assistant", "content": "a", "prefix": True}, {"role": "user", "content": "b"}],
+            [{"role": "user", "content": "x"}, {"role": "assistant", "content": "a", "prefix": "yes"}],
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(urllib.error.HTTPError) as caught:
+                    self.post({"messages": bad}, path="/apply-template")
+                self.assertEqual(caught.exception.code, 400)
+
+
 if __name__ == "__main__":
     unittest.main()

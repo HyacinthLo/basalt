@@ -100,7 +100,7 @@ class Mistral5Template:
         return self.render_spans(messages, tools, **kwargs)[0]
 
     def render_spans(self, messages, tools=None, add_generation_prompt=True, enable_thinking=None, reasoning_effort=None,
-                     preserve_thinking=True, json_schema=None, **_) -> tuple[str, list, list]:
+                     preserve_thinking=True, json_schema=None, continue_final_message=False, **_) -> tuple[str, list, list]:
         effort = "low" if enable_thinking is False else (reasoning_effort or "high")
         if effort not in EFFORTS:
             raise frontend.TemplateRequestError(f"reasoning_effort {effort!r}: use one of {', '.join(EFFORTS)}")
@@ -153,6 +153,9 @@ class Mistral5Template:
                 ctl(INST_END)
             elif role == "assistant":
                 keep_thinking = preserve_thinking is not False or end == len(messages)
+                has_calls = any(a.get("tool_calls") for a in run)
+                continue_last = end == len(messages) and not has_calls and (
+                    bool(continue_final_message) or bool(run[-1].get("prefix")))
                 pieces = []                             # text, and (thinking,) for a block kept in the prompt
                 for a in run:
                     rc = a.get("reasoning_content")
@@ -163,7 +166,7 @@ class Mistral5Template:
                         raise frontend.TemplateRequestError("an assistant message cannot hold an image")
                     pieces.extend(parts)
                 pieces = _joined(pieces, TURN_JOIN)
-                if pieces and isinstance(pieces[-1], str):
+                if not continue_last and pieces and isinstance(pieces[-1], str):
                     pieces[-1] = pieces[-1].rstrip(" ")
                 for p in pieces:
                     if isinstance(p, tuple):
@@ -179,7 +182,8 @@ class Mistral5Template:
                         data(f.get("name", ""))
                         ctl(ARGS)
                         data(json.dumps(_arguments(f.get("arguments", {})), ensure_ascii=False))
-                ctl(EOS)
+                if not continue_last:
+                    ctl(EOS)
             elif role == "tool":
                 ctl(RESULTS)
                 for p in _text(m.get("content")):
@@ -232,6 +236,8 @@ class Mistral5Parser:
         self._call_hold = () if marked else _CALL_HOLD
         self.tools_offered = {t["name"] for t in tools or [] if t.get("name")}  # none offered: a call is text as written
         self.stream_tools = stream_tools
+        self.parallel_tools = True
+        self._calls_emitted = 0
         self.call: ToolCall | None = None
         self.name_done = False
         self.call_retry_prompt: str | None = None
@@ -240,6 +246,9 @@ class Mistral5Parser:
         self._in_str = False              # inside a JSON string of the call's arguments (its text is data, never a marker)
         self._esc = False
         self.lead = True                  # nothing of the answer written yet: leading newlines are format
+
+    def _can_emit_call(self) -> bool:
+        return self.parallel_tools or self._calls_emitted == 0
 
     def set_forced_opening(self, opening: str) -> None:
         """Keep a named choice in effect for every call in the reply."""
@@ -279,6 +288,10 @@ class Mistral5Parser:
         """The call in flight ends here. `cut`: the token cap ended the output inside it, and a call that is not whole
         is dropped."""
         self._pending = None
+        if not self._can_emit_call():
+            self.call, self.name_done, self._args = None, False, []
+            self._in_str = self._esc = False
+            return
         marked = "".join(self._args).strip()
         raw = _unmark(marked)
         try:
@@ -291,6 +304,7 @@ class Mistral5Parser:
         embedded = _EMBEDDED_CALL.search(marked)
         if isinstance(args, dict) and not embedded and self.call.name in self.tools_offered:
             self.call_retry_prompt = None
+            self._calls_emitted += 1
             # A client cannot retract a streamed call if the arguments later turn out to be plain text.
             if self.stream_tools:
                 out.append(Event("tool_start", call=self.call))
@@ -362,7 +376,8 @@ class Mistral5Parser:
                 return False
             self.call = ToolCall(_unmark(buf[:at].strip()), {})
             # Publish the name and its own append-only argument list together, even across consecutive calls.
-            self._pending = (self.call.name, self._args)
+            if self._can_emit_call():
+                self._pending = (self.call.name, self._args)
             self.name_done = True
             self.buf = buf[at + len(self._separator):]
             return True
@@ -393,7 +408,7 @@ class Mistral5Parser:
             if self.name_done:
                 self._args.append(self.buf)
                 self._end_call(out, cut=capped)
-            elif not capped:
+            elif not capped and self._can_emit_call():
                 self._emit(out, "content", CALL + self.buf)
             self.buf = ""
             self.state = "content"
@@ -421,6 +436,30 @@ class Mistral5(Dialect):
     caps = {"supports_tool_calls": True, "supports_parallel_tool_calls": True, "supports_reasoning_effort": True,
             "supports_system_role": True, "supports_preserve_reasoning": True}
 
+    def openai_to_messages(self, req: dict) -> tuple[list[dict], list[dict] | None, dict]:
+        messages, tools, kwargs = super().openai_to_messages(req)
+        raw_msgs = req.get("messages") or []
+        prefix = False
+        for idx, m in enumerate(raw_msgs):
+            if "prefix" not in m:
+                continue
+            val = m["prefix"]
+            if not isinstance(val, bool):
+                raise ValueError(f"messages[{idx}].prefix: expected true or false, not {val!r}")
+            if val:
+                if idx != len(raw_msgs) - 1 or m.get("role") != "assistant" or m.get("tool_calls"):
+                    raise ValueError("prefix is only valid on a final assistant message without tool_calls")
+                prefix = True
+        template_kw = req.get("chat_template_kwargs") or {}
+        if "continue_final_message" in template_kw:
+            cfm = template_kw["continue_final_message"]
+            if not isinstance(cfm, bool):
+                raise ValueError(f"chat_template_kwargs.continue_final_message: expected true or false, not {cfm!r}")
+            prefix = prefix or cfm
+        if prefix:
+            kwargs["continue_final_message"] = True
+        return messages, tools, kwargs
+
     def effort_level(self, level):
         """The frontend's level as the settings name it: low, high (also medium, the release's default) and max."""
         if isinstance(level, int):
@@ -442,6 +481,10 @@ class Mistral5(Dialect):
 
     def parser(self, thinking, tools, stream_tools=True):
         return Mistral5Parser(thinking=thinking, tools=tools, stream_tools=stream_tools, marked=True)
+
+    def configure_tool_calls(self, parser, force: str | None, parallel: bool = True) -> None:
+        """Pass single-call (`parallel=False`) constraints to `parser`."""
+        parser.parallel_tools = parallel
 
     def literal_tags(self, controls):
         return frontend.literal_tags(controls)
