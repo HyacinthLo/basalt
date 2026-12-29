@@ -583,21 +583,21 @@ void launch_xs(int rb, const float* x, int64_t ldx, const uint16_t* w, float* y,
     else basalt::throw_invalid("bf16_gemv_fp32_mmvf_multi_rb: rb is 0, 8, 16 or 32");
 }
 
-// bf16_f32_mmvf_xs_kernel for n_in 384, 768 or 3072 and a window of up to 32 tokens (false: another shape, or x/w not
-// aligned for its pair loads). Tile width NT and rows a block R: one token a row a block; few rows (<= sm_count):
-// two-token tiles of four rows, more blocks for the same x; then wider tiles as the rows grow, and nine tokens as one
-// tile where a second tile would read the weights again.
+// bf16_f32_mmvf_xs_kernel for n_in 384, 768, 1536, 3072 (up to 32 tokens) or 5632 (up to 6 tokens) (false: another
+// shape, or x/w not aligned for pair loads). Tile width NT and rows per block R keep activation and weight registers
+// within the launch_bounds budget without spills.
 bool mmvf_xs(const float* x, int64_t ldx, const uint16_t* w0, float* y0, int64_t ldy0, int n0, const uint16_t* w1,
              float* y1, int64_t ldy1, int n1, int64_t n_in, int n_tok, cudaStream_t st) {
-    if ((n_in != 384 && n_in != 768 && n_in != 3072) || n_tok < 1 || n_tok > 32 || (ldx & 1) != 0 || !x || !w0 || !y0 ||
+    const bool ok_in = n_in == 384 || n_in == 768 || n_in == 1536 || n_in == 3072 || (n_in == 5632 && n_tok <= 6);
+    if (!ok_in || n_tok < 1 || n_tok > 32 || (ldx & 1) != 0 || !x || !w0 || !y0 ||
         !w1 || !y1 || (reinterpret_cast<uintptr_t>(x) & 7u) != 0 || (reinterpret_cast<uintptr_t>(w0) & 3u) != 0 ||
         (reinterpret_cast<uintptr_t>(w1) & 3u) != 0)
         return false;
     using Fn = void (*)(const float*, int64_t, const uint16_t*, float*, int64_t, int, const uint16_t*, float*, int64_t,
                         int, int, int);
     Fn fn = nullptr;
-    int nt = 1, r = 1;
-#define XS(BS, PPT, NT_, R_) (fn = bf16_f32_mmvf_xs_kernel<BS, PPT, NT_, R_>, nt = NT_, r = R_)
+    int bs = 256, nt = 1, r = 1;
+#define XS(BS_, PPT, NT_, R_) (fn = bf16_f32_mmvf_xs_kernel<BS_, PPT, NT_, R_>, bs = BS_, nt = NT_, r = R_)
     if (n_in == 384) {
         if (n_tok == 1) XS(192, 1, 1, 8);
         else if (n_tok == 2) XS(192, 1, 2, 8);
@@ -610,7 +610,13 @@ bool mmvf_xs(const float* x, int64_t ldx, const uint16_t* w0, float* y0, int64_t
         else if (n_tok <= 4) XS(192, 2, 4, 4);
         else if (n_tok == 9) XS(192, 2, 9, 3);
         else XS(192, 2, 8, 4);
-    } else {
+    } else if (n_in == 1536) {
+        if (n_tok == 1) XS(256, 3, 1, 4);
+        else if (n_tok == 2) XS(256, 3, 2, 4);
+        else if (n_tok <= 4) XS(256, 3, 4, 4);
+        else if (n_tok == 9) XS(256, 3, 9, 3);
+        else XS(256, 3, 8, 4);
+    } else if (n_in == 3072) {
         const int n_out = n0 + n1, sms = sm_count();
         if (n_tok == 1) XS(256, 6, 1, 1);
         else if (n_tok == 2) XS(256, 6, 2, 2);
@@ -622,10 +628,26 @@ bool mmvf_xs(const float* x, int64_t ldx, const uint16_t* w0, float* y0, int64_t
         } else if (n_tok <= 4) XS(256, 6, 4, 2);
         else if (n_tok == 9) XS(256, 6, 9, 3);
         else XS(256, 6, 8, 2);
+    } else {
+        const int n_out = n0 + n1, sms = sm_count();
+        if (n_tok == 1) XS(256, 11, 1, 1);
+        else if (n_tok == 2) {
+            if (n_out <= sms) XS(256, 11, 2, 1);
+            else XS(256, 11, 2, 2);
+        } else if (n_tok <= 4) {
+            if (n_out <= sms) XS(256, 11, 4, 1);
+            else XS(256, 11, 4, 2);
+        } else if (n_tok == 5) {
+            if (n_out <= sms) XS(256, 11, 5, 1);
+            else XS(256, 11, 5, 2);
+        } else {
+            if (n_out <= sms) XS(256, 11, 6, 1);
+            else XS(256, 11, 6, 2);
+        }
     }
 #undef XS
     const int b0 = (n0 + r - 1) / r, b1 = (n1 + r - 1) / r;
-    launch_pdl(fn, dim3((unsigned) (b0 + b1), (unsigned) ((n_tok + nt - 1) / nt)), dim3(n_in == 3072 ? 256 : 192), 0, st,
+    launch_pdl(fn, dim3((unsigned) (b0 + b1), (unsigned) ((n_tok + nt - 1) / nt)), dim3(bs), 0, st,
                x, ldx, w0, y0, ldy0, n0, n1 > 0 ? w1 : w0, n1 > 0 ? y1 : y0, n1 > 0 ? ldy1 : ldy0, n1, b0, n_tok);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) basalt::throw_runtime("bf16_gemv_fp32_mmvf xs launch: %s", cudaGetErrorString(e));
@@ -649,26 +671,30 @@ void bf16_gemv_fp32_mmvf_multi_rb(const float* x, int64_t ldx, const uint16_t* w
     const unsigned tiles = (unsigned) ((n_tok + 7) / 8);
     const int rows = tiles >= 4 ? 4 : 2;   // a window of up to 16 tokens: two weight rows a block, so a block reads each activation row once for both
     const int bs = mmvf_block_size(n_in);
-    const bool g2048 = n_in == 2048 && bs == 256, g3072 = n_in == 3072 && bs == 256, g768 = n_in == 768 && bs == 192;
-    if (rb > 0 && !(g2048 || g3072 || g768))
+    const bool g2048 = n_in == 2048 && bs == 256, g3072 = n_in == 3072 && bs == 256;
+    const bool g1536 = n_in == 1536 && bs == 256, g768 = n_in == 768 && bs == 192;
+    if (rb > 0 && !(g2048 || g3072 || g1536 || g768))
         basalt::throw_invalid("bf16_gemv_fp32_mmvf_multi_rb: no activation-stationary tile for this n_in");
     // a narrow product (under 512 weight rows) in a window the tiled kernel still takes two rows a block for (up to 24 tokens)
     // has too few blocks for the wide tile
     const bool narrow = rb < 0 && !g2048 && n_out < 512 && tiles < 4;
-    if (rb != 0 && !narrow && (g2048 || g3072 || g768) && (tiles >= 2 || rb > 0)) {
-        // one block a tile of eight tokens and RB weight rows, the tile's activations held in registers; the 2048-wide tile
-        // runs two blocks an SM, the 3072-wide one block (its registers hold six pairs of eight rows), the 768-wide three
+    if (rb != 0 && !narrow && (g2048 || g3072 || g1536 || g768) && (tiles >= 2 || rb > 0)) {
+        // one block a tile of eight tokens and RB weight rows, the tile's activations held in registers
         int pick = rb;
-        if (pick < 0) pick = g2048 ? xs_pick_2048(n_out, tiles) : xs_pick(n_out, tiles, g768 ? 3 : 1);
+        if (pick < 0) pick = g2048 ? xs_pick_2048(n_out, tiles) : xs_pick(n_out, tiles, g768 ? 3 : g1536 ? 2 : 1);
         if (g2048) {   // the original 2048-wide tile, as it was
             const dim3 g2((unsigned) ((n_out + pick - 1) / pick), tiles);
             if (pick == 32) launch_pdl(bf16_f32_mmvf_x2048_kernel<32>, g2, dim3(256), 0, st, x, ldx, w, y, ldy, n_tok, (int) n_out);
             else if (pick == 16) launch_pdl(bf16_f32_mmvf_x2048_kernel<16>, g2, dim3(256), 0, st, x, ldx, w, y, ldy, n_tok, (int) n_out);
             else if (pick == 8) launch_pdl(bf16_f32_mmvf_x2048_kernel<8>, g2, dim3(256), 0, st, x, ldx, w, y, ldy, n_tok, (int) n_out);
             else basalt::throw_invalid("bf16_gemv_fp32_mmvf_multi_rb: rb is 0, 8, 16 or 32");
+        } else if (g3072) {
+            launch_xs<256, 6, 1>(pick, x, ldx, w, y, ldy, n_tok, (int) n_out, tiles, st);
+        } else if (g1536) {
+            launch_xs<256, 3, 2>(pick, x, ldx, w, y, ldy, n_tok, (int) n_out, tiles, st);
+        } else {
+            launch_xs<192, 2, 3>(pick, x, ldx, w, y, ldy, n_tok, (int) n_out, tiles, st);
         }
-        else if (g3072) launch_xs<256, 6, 1>(pick, x, ldx, w, y, ldy, n_tok, (int) n_out, tiles, st);
-        else launch_xs<192, 2, 3>(pick, x, ldx, w, y, ldy, n_tok, (int) n_out, tiles, st);
         const cudaError_t r2 = cudaGetLastError();
         if (r2 != cudaSuccess)
             basalt::throw_runtime("bf16_gemv_fp32_mmvf_multi launch: %s", cudaGetErrorString(r2));

@@ -47,10 +47,13 @@ int main(int argc, char** argv) {
     std::normal_distribution<float> nd(0.f, 1.f);
     const int max_tok = 256;
     int bad = 0;
-    for (const int n_in : {2048, 4096, 512, 3072, 768, 64, 128, 192, 256, 320, 384, 448}) {
+    for (const int n_in : {2048, 4096, 512, 3072, 768, 5632, 1536, 64, 128, 192, 256, 320, 384, 448}) {
         const bool latent = n_in == 3072 || n_in == 768;
+        const bool wide_latent = n_in == 5632 || n_in == 1536;
         std::vector<int> outputs = {32, 128, 257, 512, 2048};
         if (latent) outputs = {3072 * 768 / n_in};
+        if (n_in == 5632) outputs = {80, 128, 1024, 1536};
+        if (n_in == 1536) outputs = {257, 5632};
         if (n_in < 512) outputs = {257};   // cover every block size, also across an unaligned pair
         for (const int n_out : outputs) {
             std::mt19937 samples(31);
@@ -82,7 +85,7 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            for (const int n_tok : {1, 2, 3, 4, 5, 7, 8, 9, 16, 17, 31, 32, 33, 64, 100, 240, 256}) {
+            for (const int n_tok : {1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17, 31, 32, 33, 64, 100, 240, 256}) {
                 ck(cudaMemset(dy, 0, (size_t) max_tok * n_out * 4), "clr");
                 k::bf16_gemv_fp32_mmvf_multi(dx, n_in, dw, dy, n_out, n_in, n_out, n_tok, nullptr);
                 std::vector<float> got = down(dy, (size_t) max_tok * n_out);
@@ -130,10 +133,12 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            if (latent || (n_in == 2048 && (n_out == 128 || n_out == 257 || n_out == 512))) {
+            if (latent || (wide_latent && (n_out == 1536 || n_out == 5632 || n_out == 80)) ||
+                (n_in == 2048 && (n_out == 128 || n_out == 257 || n_out == 512))) {
                 cudaEvent_t a, b;
                 cudaEventCreate(&a); cudaEventCreate(&b);
-                const auto timings = latent ? std::vector<int>{2, 4, 8, 16, 32, 64} : std::vector<int>{64, 110, 240};
+                const auto timings =
+                    (latent || wide_latent) ? std::vector<int>{1, 2, 4, 5, 8, 16, 32, 64} : std::vector<int>{64, 110, 240};
                 for (const int n_tok : timings) {
                     cudaEventRecord(a);
                     for (int i = 0; i < iters; ++i) k::bf16_gemv_fp32_mmvf_multi(dx, n_in, dw, dy, n_out, n_in, n_out, n_tok, nullptr);
