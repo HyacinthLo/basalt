@@ -885,7 +885,7 @@ int main(int argc, char** argv) {
     }
     bad += check_sectors(bench);
     bad += check_dispatch();
-    {   // Vectorized clamped ReLU2: FP64 accuracy, edge values (0, -0, +-inf, NaN), unaligned slice bit-invariance,
+    if (cpu::cpu_avx2_ok()) {   // Vectorized clamped ReLU2: FP64 accuracy, edge values (0, -0, +-inf, NaN),
         // AVX-512 vs AVX2 bit-equality, and multi-layer ExpertPool activation buffer reuse at 1536 x 7168.
         constexpr int N = 139;
         std::vector<float> src(N);
