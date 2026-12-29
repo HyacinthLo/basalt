@@ -158,6 +158,12 @@ void test_decode_plan() {
     fp.publish(6);
     check(fp.ready == fp.reserved, "Flash publishes all reserved layers");
 
+    DecodePlan fp_wide;
+    fp_wide.build(flash_blob, pad, 7 * flash_layer, two_missing, flash_draft);
+    check(fp_wide.size == 7 * flash_layer && fp_wide.copies.size() == 14, "Flash wide room reserves 7 full layers");
+    check(DecodePlan::has(fp_wide.reserved, 3) && DecodePlan::has(fp_wide.reserved, 5) && !DecodePlan::has(fp_wide.reserved, 6),
+          "Flash wide room extends cleanly to layers 3 and 5 after priority order");
+
     // When Flash draft layer 36 is already 100% resident on card, early layers 1 and 2 still fill spare VRAM.
     DecodePlan fp2;
     fp2.build(flash_blob, pad, 2 * flash_layer, [&](int l, int e) {

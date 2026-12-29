@@ -367,12 +367,13 @@ bool Session::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vecto
     return core::tier_map({&t, 1}, total, homes, routed);
 }
 
-// The share of the routed experts no card holds (tensor mode; the start's window policy). One card and peer report none.
+// The share of the routed experts no card holds (used by the serving loop's draft window policy).
 double Session::off_card_expert_share() const {
-    const TpExpertStore* t = m_.tp2() ? m_.tp_experts() : nullptr;
     const int64_t total = (int64_t) m_.pack().experts.size() * (int64_t) g_.n_expert;
-    if (!t || total <= 0) return 0.0;
-    return std::clamp((double) (total - t->gpu_slots()) / (double) total, 0.0, 1.0);
+    if (total <= 0) return 0.0;
+    const int64_t on_card = m_.tp2() ? (m_.tp_experts() ? m_.tp_experts()->gpu_slots() : total)
+                                     : (m_.tier() ? m_.tier()->gpu_slots() : total);
+    return std::clamp((double) (total - on_card) / (double) total, 0.0, 1.0);
 }
 
 // SLEEP: the card's expert copies go back to the driver (every expert is in RAM); WAKE takes them again, refilled with the

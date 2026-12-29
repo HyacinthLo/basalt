@@ -53,8 +53,15 @@ struct DecodePlan {
     template<class Locate>
     void build(uint64_t bytes, uint64_t pad, uint64_t room, Locate locate, int draft = kDraft) {
         if (draft <= 0 || draft >= kMaxLayers) return;
+        std::vector<int> order;
+        order.reserve((size_t) draft + 1);
         for (int l : {draft, 1, 2, 4, 0}) {
-            if (l != draft && l >= draft) continue;
+            if (l == draft || l < draft) order.push_back(l);
+        }
+        for (int l = 3; l < draft; ++l) {
+            if (l != 4) order.push_back(l);
+        }
+        for (int l : order) {
             const size_t first = copies.size();
             uint64_t end = size;
             bool fits = true;

@@ -688,9 +688,9 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             steer(bi);
             continue;
         }
-        // After sparse attention the card's experts can finish before the shared MLP. Collect
-        // and project the routed rows on their own stream while the mixer writes its update.
-        const bool overlap = fork && b.moe.layer >= 0 && b.b.kind == Kind::Sdsa;
+        // In decode windows (share == false), moe_finish and the mixer + shared MLP use disjoint buffers.
+        // Collect and project routed rows on side_ while the main stream runs the mixer and shared MLP.
+        const bool overlap = fork && b.moe.layer >= 0;
         const auto finish = [&] {
             Mx8 warm;
             if (bi + 1 < blocks.size()) {
