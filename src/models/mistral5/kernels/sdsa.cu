@@ -358,7 +358,7 @@ __global__ void __launch_bounds__(kAttnThreads, 2) attend_kernel(
 
 // Host-resident SdsaKvStream decode: sel holds remapped GPU slot indices even when n <= top_k (FORCE_SEL = true).
 template <KvFmt F, int MAX_H = kSdsaHeadTile, bool TILED = false>
-__global__ void __launch_bounds__(kAttnThreads, (F == KvFmt::Int8 && MAX_H == kSdsaHeadTile && TILED) ? 1 : 2)
+__global__ void __launch_bounds__(kAttnThreads, (F == KvFmt::Int8 && MAX_H == kSdsaHeadTile) ? 1 : 2)
 attend_kernel_mapped(const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos,
                      const int32_t* __restrict__ sel, int heads, int top_k, float scale,
                      const uint8_t* __restrict__ cache0, const uint8_t* const* __restrict__ row_cache, int64_t cs,
