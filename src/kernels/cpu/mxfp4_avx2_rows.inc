@@ -34,7 +34,7 @@ alignas(32) constexpr int32_t kNibbleShift[8] = {0, 0, 0, 0, 4, 4, 4, 4};
 
 constexpr int kMaxN = 16384;
 constexpr int kMaxT = 8;
-constexpr int kMaxHalfBlks = kMaxT * kMaxN / (2 * QK_MXFP4);
+constexpr int kMaxPairs = kMaxN / (2 * QK_MXFP4);
 constexpr int kMaxFused2RowT = BASALT_MXFP4_VNNI ? 3 : 2;
 
 // The pool streams the rows from DRAM, so each row asks for its bytes this far ahead of the decode (in bytes).
@@ -47,17 +47,25 @@ struct alignas(32) TokBlk {
     __m256i seed;
 };
 
-// Even blocks (2*ip) and odd blocks (2*ip + 1) sit in separate contiguous halves for sequential streaming.
-struct alignas(32) TokBuf {
-    TokBlk even[kMaxHalfBlks];
-    TokBlk odd[kMaxHalfBlks];
-    float d_even[kMaxHalfBlks];
-    float d_odd[kMaxHalfBlks];
+// Even blocks (2*ip) and odd blocks (2*ip + 1) of one token sit in separate contiguous halves for sequential streaming.
+struct alignas(32) TokSlot256 {
+    TokBlk even[kMaxPairs];
+    TokBlk odd[kMaxPairs];
+    float d_even[kMaxPairs];
+    float d_odd[kMaxPairs];
 };
 
-TokBuf* tok_buf() {
-    alignas(32) static thread_local TokBuf buf;
-    return &buf;
+struct alignas(32) TokCache256 {
+    TokSlot256 slots[kMaxT];
+    uint64_t epoch[kMaxT] = {};
+    const void* ptr[kMaxT] = {};
+    int npairs[kMaxT] = {};
+    int next = 0;
+};
+
+TokCache256& tok_cache() {
+    alignas(32) static thread_local TokCache256 cache;
+    return cache;
 }
 
 inline float h2f(uint16_t h) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) h))); }
@@ -75,8 +83,7 @@ inline __m256i decode_blk(const block_mxfp4* x, const __m256i values, const __m2
     return _mm256_shuffle_epi8(values, _mm256_and_si256(_mm256_srlv_epi32(bits, nibble), m4b));
 }
 
-template <int NT>
-inline void prep_tokens(const block_q8_0* const* y, int npairs, TokBuf* tb) {
+inline void prep_one_token(const block_q8_0* y, int npairs, TokSlot256& dst) {
     const __m256i bias = _mm256_set1_epi8(12);
 #if BASALT_MXFP4_VNNI
     const __m256i zero = _mm256_setzero_si256();
@@ -84,31 +91,75 @@ inline void prep_tokens(const block_q8_0* const* y, int npairs, TokBuf* tb) {
     const __m256i neg_ones = _mm256_set1_epi16(-1);
 #endif
     for (int ip = 0; ip < npairs; ++ip) {
-        TokBlk* de = tb->even + (size_t) ip * NT;
-        TokBlk* dod = tb->odd + (size_t) ip * NT;
-        float* fe = tb->d_even + (size_t) ip * NT;
-        float* fo = tb->d_odd + (size_t) ip * NT;
-        for (int t = 0; t < NT; ++t) {
-            const __m256i q0 = _mm256_loadu_si256((const __m256i*) y[t][2 * ip + 0].qs);
-            const __m256i q1 = _mm256_loadu_si256((const __m256i*) y[t][2 * ip + 1].qs);
-            de[t].y = q0;
-            dod[t].y = q1;
+        const __m256i q0 = _mm256_loadu_si256((const __m256i*) y[2 * ip + 0].qs);
+        const __m256i q1 = _mm256_loadu_si256((const __m256i*) y[2 * ip + 1].qs);
+        dst.even[ip].y = q0;
+        dst.odd[ip].y = q1;
 #if BASALT_MXFP4_VNNI
-            de[t].seed = _mm256_sub_epi32(zero, _mm256_dpbusd_avx_epi32(zero, bias, q0));
-            dod[t].seed = _mm256_sub_epi32(zero, _mm256_dpbusd_avx_epi32(zero, bias, q1));
+        dst.even[ip].seed = _mm256_sub_epi32(zero, _mm256_dpbusd_avx_epi32(zero, bias, q0));
+        dst.odd[ip].seed = _mm256_sub_epi32(zero, _mm256_dpbusd_avx_epi32(zero, bias, q1));
 #else
-            de[t].seed = _mm256_madd_epi16(_mm256_maddubs_epi16(bias, q0), neg_ones);
-            dod[t].seed = _mm256_madd_epi16(_mm256_maddubs_epi16(bias, q1), neg_ones);
+        dst.even[ip].seed = _mm256_madd_epi16(_mm256_maddubs_epi16(bias, q0), neg_ones);
+        dst.odd[ip].seed = _mm256_madd_epi16(_mm256_maddubs_epi16(bias, q1), neg_ones);
 #endif
-            fe[t] = h2f(y[t][2 * ip + 0].d);
-            fo[t] = h2f(y[t][2 * ip + 1].d);
+        dst.d_even[ip] = h2f(y[2 * ip + 0].d);
+        dst.d_odd[ip] = h2f(y[2 * ip + 1].d);
+    }
+}
+
+template <int NT>
+inline void prep_tokens(const block_q8_0* const* y, int npairs, const TokSlot256** tk) {
+    TokCache256& cache = tok_cache();
+    const uint64_t tag = native_act_epoch();
+    if (tag == 0) {
+        for (int t = 0; t < NT; ++t) {
+            cache.epoch[t] = 0;
+            prep_one_token(y[t], npairs, cache.slots[t]);
+            tk[t] = &cache.slots[t];
         }
+        return;
+    }
+    uint8_t pinned = 0;
+    int slot_of[NT];
+    for (int t = 0; t < NT; ++t) {
+        int found = -1;
+        for (int s = 0; s < kMaxT; ++s) {
+            if (cache.epoch[s] == tag && cache.ptr[s] == y[t] && cache.npairs[s] == npairs) {
+                found = s;
+                break;
+            }
+        }
+        slot_of[t] = found;
+        if (found >= 0) pinned |= (uint8_t) (1u << found);
+    }
+    for (int t = 0; t < NT; ++t) {
+        int s = slot_of[t];
+        if (s < 0) {
+            for (int t2 = 0; t2 < t; ++t2) {
+                if (y[t2] == y[t]) {
+                    s = slot_of[t2];
+                    break;
+                }
+            }
+        }
+        if (s < 0) {
+            while (pinned & (1u << cache.next)) cache.next = (cache.next + 1) & (kMaxT - 1);
+            s = cache.next;
+            cache.next = (cache.next + 1) & (kMaxT - 1);
+            pinned |= (uint8_t) (1u << s);
+            prep_one_token(y[t], npairs, cache.slots[s]);
+            cache.epoch[s] = tag;
+            cache.ptr[s] = y[t];
+            cache.npairs[s] = npairs;
+        }
+        slot_of[t] = s;
+        tk[t] = &cache.slots[s];
     }
 }
 
 // Single-token (NT == 1): single sequential sweep over both blocks per pair, keeping all 2*R accumulators live.
 template <int R>
-inline void rows_dot_1tok(const block_mxfp4* const* w, int npairs, const TokBuf* tb, float (*res)[kMaxT]) {
+inline void rows_dot_1tok(const block_mxfp4* const* w, int npairs, const TokSlot256* tb, float (*res)[kMaxT]) {
     const __m256i values = _mm256_load_si256((const __m256i*) kValuesU8);
     const __m256i m4b = _mm256_set1_epi8(0x0f);
     const __m256i nibble = _mm256_load_si256((const __m256i*) kNibbleShift);
@@ -159,8 +210,8 @@ inline void rows_dot_1tok(const block_mxfp4* const* w, int npairs, const TokBuf*
     for (int k = 0; k < R; ++k) res[k][0] = hsum8(_mm256_add_ps(acc1[k], acc2[k]));
 }
 
-template <int NT>
-inline void dot_half_1row(const block_mxfp4* p0, int npairs, const TokBlk* tk, const float* td, __m256* acc_out) {
+template <int NT, bool Odd>
+inline void dot_half_1row(const block_mxfp4* p0, int npairs, const TokSlot256* const* tk, __m256* acc_out) {
     const __m256i values = _mm256_load_si256((const __m256i*) kValuesU8);
     const __m256i m4b = _mm256_set1_epi8(0x0f);
     const __m256i nibble = _mm256_load_si256((const __m256i*) kNibbleShift);
@@ -175,24 +226,24 @@ inline void dot_half_1row(const block_mxfp4* p0, int npairs, const TokBlk* tk, c
         const __m256i wu = decode_blk(p0, values, m4b, nibble);
         const __m256 sv = _mm256_broadcast_ss(&kE8m0Lut.v[p0->e]);
         for (int t = 0; t < NT; ++t) {
-            const __m256 dv = _mm256_broadcast_ss(td + t);
+            const TokBlk& tb = Odd ? tk[t]->odd[ip] : tk[t]->even[ip];
+            const float* td = Odd ? &tk[t]->d_odd[ip] : &tk[t]->d_even[ip];
+            const __m256 dv = _mm256_broadcast_ss(td);
 #if BASALT_MXFP4_VNNI
-            const __m256i p = _mm256_dpbusd_avx_epi32(tk[t].seed, wu, tk[t].y);
+            const __m256i p = _mm256_dpbusd_avx_epi32(tb.seed, wu, tb.y);
 #else
             const __m256i p =
-                _mm256_add_epi32(tk[t].seed, _mm256_madd_epi16(_mm256_maddubs_epi16(wu, tk[t].y), ones));
+                _mm256_add_epi32(tb.seed, _mm256_madd_epi16(_mm256_maddubs_epi16(wu, tb.y), ones));
 #endif
             a0[t] = _mm256_fmadd_ps(_mm256_mul_ps(dv, sv), _mm256_cvtepi32_ps(p), a0[t]);
         }
         p0 += 2;
-        tk += NT;
-        td += NT;
     }
     for (int t = 0; t < NT; ++t) acc_out[t] = a0[t];
 }
 
-template <int NT>
-inline void dot_half_2row(const block_mxfp4* p0, const block_mxfp4* p1, int npairs, const TokBlk* tk, const float* td,
+template <int NT, bool Odd>
+inline void dot_half_2row(const block_mxfp4* p0, const block_mxfp4* p1, int npairs, const TokSlot256* const* tk,
                           __m256 (*acc_out)[NT]) {
     const __m256i values = _mm256_load_si256((const __m256i*) kValuesU8);
     const __m256i m4b = _mm256_set1_epi8(0x0f);
@@ -211,9 +262,11 @@ inline void dot_half_2row(const block_mxfp4* p0, const block_mxfp4* p1, int npai
         const __m256 sv0 = _mm256_broadcast_ss(&kE8m0Lut.v[p0->e]);
         const __m256 sv1 = _mm256_broadcast_ss(&kE8m0Lut.v[p1->e]);
         for (int t = 0; t < NT; ++t) {
-            const __m256i y = tk[t].y;
-            const __m256i seed = tk[t].seed;
-            const __m256 dv = _mm256_broadcast_ss(td + t);
+            const TokBlk& tb = Odd ? tk[t]->odd[ip] : tk[t]->even[ip];
+            const float* td = Odd ? &tk[t]->d_odd[ip] : &tk[t]->d_even[ip];
+            const __m256i y = tb.y;
+            const __m256i seed = tb.seed;
+            const __m256 dv = _mm256_broadcast_ss(td);
 #if BASALT_MXFP4_VNNI
             const __m256i q0 = _mm256_dpbusd_avx_epi32(seed, wu0, y);
             const __m256i q1 = _mm256_dpbusd_avx_epi32(seed, wu1, y);
@@ -226,8 +279,6 @@ inline void dot_half_2row(const block_mxfp4* p0, const block_mxfp4* p1, int npai
         }
         p0 += 2;
         p1 += 2;
-        tk += NT;
-        td += NT;
     }
     for (int t = 0; t < NT; ++t) {
         acc_out[0][t] = a0[t];
@@ -236,39 +287,39 @@ inline void dot_half_2row(const block_mxfp4* p0, const block_mxfp4* p1, int npai
 }
 
 template <int NT>
-inline void rows_dot_2(const block_mxfp4* w0, const block_mxfp4* w1, int npairs, const TokBuf* tb,
+inline void rows_dot_2(const block_mxfp4* w0, const block_mxfp4* w1, int npairs, const TokSlot256* const* tk,
                        float (*res)[kMaxT]) {
     if constexpr (NT == 1) {
         const block_mxfp4* w[2] = {w0, w1};
-        rows_dot_1tok<2>(w, npairs, tb, res);
+        rows_dot_1tok<2>(w, npairs, tk[0], res);
     } else if constexpr (NT <= kMaxFused2RowT) {
         alignas(32) __m256 acc1[2][NT], acc2[2][NT];
-        dot_half_2row<NT>(w0, w1, npairs, tb->even, tb->d_even, acc1);
-        dot_half_2row<NT>(w0 + 1, w1 + 1, npairs, tb->odd, tb->d_odd, acc2);
+        dot_half_2row<NT, false>(w0, w1, npairs, tk, acc1);
+        dot_half_2row<NT, true>(w0 + 1, w1 + 1, npairs, tk, acc2);
         for (int k = 0; k < 2; ++k)
             for (int t = 0; t < NT; ++t) res[k][t] = hsum8(_mm256_add_ps(acc1[k][t], acc2[k][t]));
     } else {
         // Run both rows on the even half, then both on the odd half: zero accumulator spills in each 1-row pass
         // while keeping the active token half hot in L1D across both rows.
         alignas(32) __m256 acc1[2][NT], acc2[2][NT];
-        dot_half_1row<NT>(w0, npairs, tb->even, tb->d_even, acc1[0]);
-        dot_half_1row<NT>(w1, npairs, tb->even, tb->d_even, acc1[1]);
-        dot_half_1row<NT>(w0 + 1, npairs, tb->odd, tb->d_odd, acc2[0]);
-        dot_half_1row<NT>(w1 + 1, npairs, tb->odd, tb->d_odd, acc2[1]);
+        dot_half_1row<NT, false>(w0, npairs, tk, acc1[0]);
+        dot_half_1row<NT, false>(w1, npairs, tk, acc1[1]);
+        dot_half_1row<NT, true>(w0 + 1, npairs, tk, acc2[0]);
+        dot_half_1row<NT, true>(w1 + 1, npairs, tk, acc2[1]);
         for (int k = 0; k < 2; ++k)
             for (int t = 0; t < NT; ++t) res[k][t] = hsum8(_mm256_add_ps(acc1[k][t], acc2[k][t]));
     }
 }
 
 template <int NT>
-inline void rows_dot_1(const block_mxfp4* w0, int npairs, const TokBuf* tb, float (*res)[kMaxT]) {
+inline void rows_dot_1(const block_mxfp4* w0, int npairs, const TokSlot256* const* tk, float (*res)[kMaxT]) {
     if constexpr (NT == 1) {
         const block_mxfp4* w[1] = {w0};
-        rows_dot_1tok<1>(w, npairs, tb, res);
+        rows_dot_1tok<1>(w, npairs, tk[0], res);
     } else {
         alignas(32) __m256 acc1[NT], acc2[NT];
-        dot_half_1row<NT>(w0, npairs, tb->even, tb->d_even, acc1);
-        dot_half_1row<NT>(w0 + 1, npairs, tb->odd, tb->d_odd, acc2);
+        dot_half_1row<NT, false>(w0, npairs, tk, acc1);
+        dot_half_1row<NT, true>(w0 + 1, npairs, tk, acc2);
         for (int t = 0; t < NT; ++t) res[0][t] = hsum8(_mm256_add_ps(acc1[t], acc2[t]));
     }
 }
@@ -279,13 +330,13 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const Swi
     const block_q8_0* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_0*) act[t];
     const int npairs = n / (2 * QK_MXFP4);
-    TokBuf* tb = tok_buf();
-    prep_tokens<NT>(y, npairs, tb);
+    const TokSlot256* tk[NT];
+    prep_tokens<NT>(y, npairs, tk);
     float res[2][kMaxT];
     for (int r = r0; r < r1; ++r) {
         const block_mxfp4* wg = (const block_mxfp4*) (blob + (size_t) r * gu_row);
         const block_mxfp4* wu = (const block_mxfp4*) (blob + up_off + (size_t) r * gu_row);
-        rows_dot_2<NT>(wg, wu, npairs, tb, res);
+        rows_dot_2<NT>(wg, wu, npairs, tk, res);
         for (int t = 0; t < NT; ++t) ff[t][r] = swiglu(glu, res[0][t], res[1][t]);
     }
 }
@@ -295,14 +346,14 @@ void down_rows(const uint8_t* w0, size_t row_bytes, int n, const void* const* ac
     const block_q8_0* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_0*) act[t];
     const int npairs = n / (2 * QK_MXFP4);
-    TokBuf* tb = tok_buf();
-    prep_tokens<NT>(y, npairs, tb);
+    const TokSlot256* tk[NT];
+    prep_tokens<NT>(y, npairs, tk);
     float res[2][kMaxT];
     int r = r0;
     for (; r + 2 <= r1; r += 2) {
         const block_mxfp4* rA = (const block_mxfp4*) (w0 + (size_t) r * row_bytes);
         const block_mxfp4* rB = (const block_mxfp4*) (w0 + (size_t) (r + 1) * row_bytes);
-        rows_dot_2<NT>(rA, rB, npairs, tb, res);
+        rows_dot_2<NT>(rA, rB, npairs, tk, res);
         for (int t = 0; t < NT; ++t) {
             out[t][r] = res[0][t];
             out[t][r + 1] = res[1][t];
@@ -310,7 +361,7 @@ void down_rows(const uint8_t* w0, size_t row_bytes, int n, const void* const* ac
     }
     if (r < r1) {
         const block_mxfp4* rA = (const block_mxfp4*) (w0 + (size_t) r * row_bytes);
-        rows_dot_1<NT>(rA, npairs, tb, res);
+        rows_dot_1<NT>(rA, npairs, tk, res);
         for (int t = 0; t < NT; ++t) out[t][r] = res[0][t];
     }
 }

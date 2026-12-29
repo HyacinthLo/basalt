@@ -18,6 +18,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <random>
 #include <string>
@@ -871,10 +872,117 @@ int main(int argc, char** argv) {
     }
     bad += check_sectors(bench);
     bad += check_dispatch();
+    {   // Vectorized clamped ReLU2: FP64 accuracy, edge values (0, -0, +-inf, NaN), unaligned slice bit-invariance,
+        // AVX-512 vs AVX2 bit-equality, and multi-layer ExpertPool activation buffer reuse at 1536 x 7168.
+        constexpr int N = 139;
+        std::vector<float> src(N);
+        std::mt19937 rng(9001);
+        std::uniform_real_distribution<float> ud(-120.f, 120.f);
+        for (int i = 0; i < N; ++i) src[i] = ud(rng);
+        src[0] = 0.f;
+        src[1] = -0.f;
+        src[2] = -1e20f;
+        src[3] = 1e20f;
+        src[4] = std::numeric_limits<float>::infinity();
+        src[5] = -std::numeric_limits<float>::infinity();
+        src[6] = std::nanf("");
+        src[7] = 1e-7f;
+        src[8] = 7.9f * 30.f;
+        src[9] = 9.5f * 30.f;
+        int rbad = 0;
+        for (float cap : {16.f, 30.f}) {
+            std::vector<float> a2 = src, a2s = src, a5 = src, a5s = src;
+            float *p2[1] = {a2.data()}, *p2s[1] = {a2s.data()}, *p5[1] = {a5.data()}, *p5s[1] = {a5s.data()};
+            cpu::mxfp4_256_relu2_cap(p2, 1, 0, N, cap);
+            cpu::mxfp4_256_relu2_cap(p2s, 1, 0, 17, cap);
+            cpu::mxfp4_256_relu2_cap(p2s, 1, 17, 50, cap);
+            cpu::mxfp4_256_relu2_cap(p2s, 1, 50, N, cap);
+            if (std::memcmp(a2.data(), a2s.data(), N * sizeof(float)) != 0) ++rbad;
+            if (cpu::cpu_avx512_novbmi_ok()) {
+                cpu::mxfp4_512_relu2_cap(p5, 1, 0, N, cap);
+                cpu::mxfp4_512_relu2_cap(p5s, 1, 0, 19, cap);
+                cpu::mxfp4_512_relu2_cap(p5s, 1, 19, 67, cap);
+                cpu::mxfp4_512_relu2_cap(p5s, 1, 67, N, cap);
+                if (std::memcmp(a5.data(), a5s.data(), N * sizeof(float)) != 0) ++rbad;
+                if (std::memcmp(a2.data(), a5.data(), N * sizeof(float)) != 0) ++rbad;
+            }
+            for (int i = 0; i < N; ++i) {
+                if (std::isnan(src[i])) {
+                    if (!std::isnan(a2[i])) ++rbad;
+                    continue;
+                }
+                const double x = src[i];
+                const double v = x <= 0.0 ? 0.0 : (double) cap * std::tanh(x / (double) cap);
+                const double ref = v * v;
+                const double err = std::abs((double) a2[i] - ref);
+                if (x <= 0.0 && (a2[i] != 0.f || std::signbit(a2[i]))) ++rbad;
+                if (err > 1e-6 * std::max(1.0, ref) + 1e-6) ++rbad;
+            }
+        }
+        // Two sequential ExpertPool layers reusing the exact same act buffer addresses must not serve stale cached preps.
+        {
+            constexpr int H = 1536, FF = 7168, T = 5;
+            cpu::NativeFmt f{};
+            std::string err;
+            if (!cpu::native_fmt(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, H, FF, f, err)) ++rbad;
+            cpu::native_fmt_gateless(f, 30.f);
+            std::vector<uint8_t> blob(f.bytes);
+            random_mxfp4(blob, rng);
+            cpu::mxfp4_permute_down_colmajor(blob.data() + f.down_off, H, FF);
+            f.sparse_down = true;
+            cpu::ExpertPool pool(4);
+            std::vector<std::vector<uint8_t>> act(T, std::vector<uint8_t>(cpu::kNativeActBytes));
+            std::vector<std::vector<float>> out0(T, std::vector<float>(H)), out1(T, std::vector<float>(H));
+            std::vector<float> xv(H);
+            std::normal_distribution<float> nd(0.f, 0.5f);
+            cpu::ExpertJobMulti jobs[2];
+            for (int layer = 0; layer < 2; ++layer) {
+                for (int t = 0; t < T; ++t) {
+                    for (float& v : xv) v = nd(rng) + (float) (layer * 2 - 1) * 0.25f;
+                    cpu::native_quant_act(f, xv.data(), act[t].data());
+                }
+                jobs[0].blob = jobs[1].blob = blob.data();
+                jobs[0].nt = T;
+                jobs[1].nt = 3;
+                for (int t = 0; t < T; ++t) {
+                    jobs[0].nact[t] = act[t].data();
+                    jobs[0].out[t] = out0[t].data();
+                }
+                for (int t = 0; t < 3; ++t) {
+                    jobs[1].nact[t] = act[t * 2].data();
+                    jobs[1].out[t] = out1[t].data();
+                }
+                pool.run_split_multi_native(f, jobs, 2);
+                // Re-running standalone with act_epoch == 0 must match the pooled cached result bit for bit.
+                std::vector<std::vector<float>> ref_ff(T, std::vector<float>(FF)), ref_out(T, std::vector<float>(H));
+                const void* ap[T];
+                float *ffp[T], *op[T];
+                const float* cffp[T];
+                for (int t = 0; t < T; ++t) {
+                    ap[t] = act[t].data();
+                    ffp[t] = ref_ff[t].data();
+                    cffp[t] = ref_ff[t].data();
+                    op[t] = ref_out[t].data();
+                }
+                cpu::native_gu_rows(f, blob.data(), ap, T, ffp, 0, FF);
+                if (cpu::cpu_avx512_novbmi_ok())
+                    cpu::mxfp4_512_sparse_down_rows(blob.data() + f.down_off, H, FF, cffp, T, op, 0, H);
+                else
+                    cpu::mxfp4_256_sparse_down_rows(blob.data() + f.down_off, H, FF, cffp, T, op, 0, H);
+                for (int t = 0; t < T; ++t)
+                    if (std::memcmp(out0[t].data(), ref_out[t].data(), (size_t) H * sizeof(float)) != 0) ++rbad;
+                for (int t = 0; t < 3; ++t)
+                    if (std::memcmp(out1[t].data(), ref_out[t * 2].data(), (size_t) H * sizeof(float)) != 0) ++rbad;
+            }
+        }
+        std::printf("  relu2_cap + pool act_epoch cache (1536x7168): %s\n", rbad ? "FAIL" : "ok");
+        bad += rbad;
+    }
     bad += check_sparse_down(64, 32);      // single chunk, single group
     bad += check_sparse_down(192, 96);     // odd chunk count (3) and odd group count (3)
     bad += check_sparse_down(1024, 2048);
     bad += check_sparse_down(768, 4096);   // a gateless MXFP4 expert of 768 x 4096
+    bad += check_sparse_down(1536, 7168);  // a gateless MXFP4 expert of 1536 x 7168
     std::printf("mxfp4_cpu_rows_test: %s\n", bad ? "FAIL" : "PASS");
     if (bench) run_bench();
     return bad ? 1 : 0;

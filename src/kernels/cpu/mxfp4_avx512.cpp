@@ -9,6 +9,7 @@
 // single-token dot for all valid Q8_0 activations (bytes in [-127, 127]).
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 #include "sectors/down.hpp"
+#include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/swiglu.hpp"
 #include "basalt/platform/compiler.hpp"
 
@@ -46,6 +47,7 @@ alignas(16) constexpr uint8_t kValuesU8[16] = {
 
 constexpr int kMaxN = 16384;
 constexpr int kMaxT = 8;
+constexpr int kMaxPairs = kMaxN / 64;
 
 // Pre-packed Q8_0 pair for 64 values (2 block_q8_0) per token: low 256 bits = block 2*ip, high 256 bits = 2*ip + 1.
 // `seed` holds -12 * four-wise byte sums of `a` to cancel the +12 unsigned weight bias in one vpdpbusd.
@@ -55,9 +57,17 @@ struct alignas(64) TokPair512 {
     __m512 d;
 };
 
-TokPair512* tok_buf() {
-    alignas(64) static thread_local TokPair512 buf[kMaxT * kMaxN / 64];
-    return buf;
+struct alignas(64) TokCache512 {
+    TokPair512 slots[kMaxT][kMaxPairs];
+    uint64_t epoch[kMaxT] = {};
+    const void* ptr[kMaxT] = {};
+    int npairs[kMaxT] = {};
+    int next = 0;
+};
+
+TokCache512& tok_cache() {
+    alignas(64) static thread_local TokCache512 cache;
+    return cache;
 }
 
 inline float h2f(uint16_t h) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) h))); }
@@ -92,23 +102,69 @@ BASALT_FORCEINLINE DecPair decode_pair(const block_mxfp4* x, const __m512i value
     return {wu, ws};
 }
 
-template <int NT>
-BASALT_NOINLINE void prep_tokens(const block_q8_0* const* y, int npairs, TokPair512* tb) {
+BASALT_NOINLINE void prep_one_token(const block_q8_0* y, int npairs, TokPair512* dst) {
     const __m512i bias = _mm512_set1_epi8(12);
     const __m512i zero = _mm512_setzero_si512();
     const __mmask8 hi_256 = (__mmask8) 0xf0u;
     const __mmask16 hi_half = (__mmask16) 0xff00u;
     for (int ip = 0; ip < npairs; ++ip) {
+        const __m512i a0 = _mm512_broadcast_i64x4(_mm256_loadu_si256((const __m256i*) y[2 * ip + 0].qs));
+        const __m512i a = _mm512_mask_broadcast_i64x4(
+            a0, hi_256, _mm256_loadu_si256((const __m256i*) y[2 * ip + 1].qs));
+        dst[ip].a = a;
+        dst[ip].seed = _mm512_sub_epi32(zero, _mm512_dpbusd_epi32(zero, bias, a));
+        const __m512 d0 = _mm512_set1_ps(h2f(y[2 * ip + 0].d));
+        dst[ip].d = _mm512_mask_broadcastss_ps(d0, hi_half, _mm_set_ss(h2f(y[2 * ip + 1].d)));
+    }
+}
+
+template <int NT>
+void prep_tokens(const block_q8_0* const* y, int npairs, const TokPair512** tk) {
+    TokCache512& cache = tok_cache();
+    const uint64_t tag = native_act_epoch();
+    if (tag == 0) {
         for (int t = 0; t < NT; ++t) {
-            TokPair512& dst = tb[(size_t) ip * NT + t];
-            const __m512i a0 = _mm512_broadcast_i64x4(_mm256_loadu_si256((const __m256i*) y[t][2 * ip + 0].qs));
-            const __m512i a = _mm512_mask_broadcast_i64x4(
-                a0, hi_256, _mm256_loadu_si256((const __m256i*) y[t][2 * ip + 1].qs));
-            dst.a = a;
-            dst.seed = _mm512_sub_epi32(zero, _mm512_dpbusd_epi32(zero, bias, a));
-            const __m512 d0 = _mm512_set1_ps(h2f(y[t][2 * ip + 0].d));
-            dst.d = _mm512_mask_broadcastss_ps(d0, hi_half, _mm_set_ss(h2f(y[t][2 * ip + 1].d)));
+            cache.epoch[t] = 0;
+            prep_one_token(y[t], npairs, cache.slots[t]);
+            tk[t] = cache.slots[t];
         }
+        return;
+    }
+    uint8_t pinned = 0;
+    int slot_of[NT];
+    for (int t = 0; t < NT; ++t) {
+        int found = -1;
+        for (int s = 0; s < kMaxT; ++s) {
+            if (cache.epoch[s] == tag && cache.ptr[s] == y[t] && cache.npairs[s] == npairs) {
+                found = s;
+                break;
+            }
+        }
+        slot_of[t] = found;
+        if (found >= 0) pinned |= (uint8_t) (1u << found);
+    }
+    for (int t = 0; t < NT; ++t) {
+        int s = slot_of[t];
+        if (s < 0) {
+            for (int t2 = 0; t2 < t; ++t2) {
+                if (y[t2] == y[t]) {
+                    s = slot_of[t2];
+                    break;
+                }
+            }
+        }
+        if (s < 0) {
+            while (pinned & (1u << cache.next)) cache.next = (cache.next + 1) & (kMaxT - 1);
+            s = cache.next;
+            cache.next = (cache.next + 1) & (kMaxT - 1);
+            pinned |= (uint8_t) (1u << s);
+            prep_one_token(y[t], npairs, cache.slots[s]);
+            cache.epoch[s] = tag;
+            cache.ptr[s] = y[t];
+            cache.npairs[s] = npairs;
+        }
+        slot_of[t] = s;
+        tk[t] = cache.slots[s];
     }
 }
 
@@ -135,15 +191,15 @@ struct TokAcc {
         if constexpr (NT >= 8) v7 = z;
     }
 
-    BASALT_FORCEINLINE void fma_pair(const DecPair& dp, const TokPair512* tk) {
-        v0 = fma_one_tok(v0, dp, tk[0]);
-        if constexpr (NT >= 2) v1 = fma_one_tok(v1, dp, tk[1]);
-        if constexpr (NT >= 3) v2 = fma_one_tok(v2, dp, tk[2]);
-        if constexpr (NT >= 4) v3 = fma_one_tok(v3, dp, tk[3]);
-        if constexpr (NT >= 5) v4 = fma_one_tok(v4, dp, tk[4]);
-        if constexpr (NT >= 6) v5 = fma_one_tok(v5, dp, tk[5]);
-        if constexpr (NT >= 7) v6 = fma_one_tok(v6, dp, tk[6]);
-        if constexpr (NT >= 8) v7 = fma_one_tok(v7, dp, tk[7]);
+    BASALT_FORCEINLINE void fma_pair(const DecPair& dp, const TokPair512* const* tk, int ip) {
+        v0 = fma_one_tok(v0, dp, tk[0][ip]);
+        if constexpr (NT >= 2) v1 = fma_one_tok(v1, dp, tk[1][ip]);
+        if constexpr (NT >= 3) v2 = fma_one_tok(v2, dp, tk[2][ip]);
+        if constexpr (NT >= 4) v3 = fma_one_tok(v3, dp, tk[3][ip]);
+        if constexpr (NT >= 5) v4 = fma_one_tok(v4, dp, tk[4][ip]);
+        if constexpr (NT >= 6) v5 = fma_one_tok(v5, dp, tk[5][ip]);
+        if constexpr (NT >= 7) v6 = fma_one_tok(v6, dp, tk[6][ip]);
+        if constexpr (NT >= 8) v7 = fma_one_tok(v7, dp, tk[7][ip]);
     }
 
     BASALT_FORCEINLINE void store_hsum(float* dst) const {
@@ -162,7 +218,7 @@ struct TokAcc {
 // and accumulated in turn so only one decoded row (wu, ws) is live at once, avoiding ZMM stack spills across all
 // (R, NT) combinations.
 template <int R, int NT>
-BASALT_NOINLINE void rows_dot(const block_mxfp4* const* w, int npairs, const TokPair512* tb, float (*res)[kMaxT]) {
+BASALT_NOINLINE void rows_dot(const block_mxfp4* const* w, int npairs, const TokPair512* const* tk, float (*res)[kMaxT]) {
     static_assert(R >= 1 && R <= 2 && R * NT <= 16, "accumulators fit the 32 ZMM registers with the decoded row");
     const __m512i values_u8 = _mm512_broadcast_i32x4(_mm_load_si128((const __m128i*) kValuesU8));
     const __m512i m4b = _mm512_set1_epi8(0x0f);
@@ -178,11 +234,10 @@ BASALT_NOINLINE void rows_dot(const block_mxfp4* const* w, int npairs, const Tok
     if constexpr (R >= 2) acc1.zero();
 
     for (int ip = 0; ip < npairs; ++ip) {
-        const TokPair512* tk = tb + (size_t) ip * NT;
         if constexpr (NT == 1) {
-            const __m512i a = tk[0].a;
-            const __m512i seed = tk[0].seed;
-            const __m512 d = tk[0].d;
+            const __m512i a = tk[0][ip].a;
+            const __m512i seed = tk[0][ip].seed;
+            const __m512 d = tk[0][ip].d;
             {
                 const DecPair dp = decode_pair(w0 + 2 * ip, values_u8, m4b, hi_half, hi_nibble);
                 acc0.v0 = _mm512_fmadd_ps(_mm512_mul_ps(d, dp.ws), _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(seed, dp.wu, a)), acc0.v0);
@@ -192,8 +247,8 @@ BASALT_NOINLINE void rows_dot(const block_mxfp4* const* w, int npairs, const Tok
                 acc1.v0 = _mm512_fmadd_ps(_mm512_mul_ps(d, dp.ws), _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(seed, dp.wu, a)), acc1.v0);
             }
         } else {
-            acc0.fma_pair(decode_pair(w0 + 2 * ip, values_u8, m4b, hi_half, hi_nibble), tk);
-            if constexpr (R >= 2) acc1.fma_pair(decode_pair(w1 + 2 * ip, values_u8, m4b, hi_half, hi_nibble), tk);
+            acc0.fma_pair(decode_pair(w0 + 2 * ip, values_u8, m4b, hi_half, hi_nibble), tk, ip);
+            if constexpr (R >= 2) acc1.fma_pair(decode_pair(w1 + 2 * ip, values_u8, m4b, hi_half, hi_nibble), tk, ip);
         }
     }
     acc0.store_hsum(res[0]);
@@ -206,13 +261,13 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const Swi
     const block_q8_0* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_0*) act[t];
     const int npairs = n / (2 * QK_MXFP4);
-    TokPair512* tb = tok_buf();
-    prep_tokens<NT>(y, npairs, tb);
+    const TokPair512* tk[NT];
+    prep_tokens<NT>(y, npairs, tk);
     float res[2][kMaxT];
     for (int r = r0; r < r1; ++r) {
         const block_mxfp4* w[2] = {(const block_mxfp4*) (blob + (size_t) r * gu_row),
                                    (const block_mxfp4*) (blob + up_off + (size_t) r * gu_row)};
-        rows_dot<2, NT>(w, npairs, tb, res);
+        rows_dot<2, NT>(w, npairs, tk, res);
         for (int t = 0; t < NT; ++t) ff[t][r] = swiglu(glu, res[0][t], res[1][t]);
     }
 }
@@ -221,7 +276,7 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const Swi
 // Kept out-of-line as one loop frame so values_u8/m4b stay in ZMM registers across all rows without per-block call
 // overhead or register interference from the R=2/R=1 tail paths.
 template <int R, int NT>
-BASALT_NOINLINE void down_rows_main(const uint8_t* w0, size_t row_bytes, int npairs, const TokPair512* tb,
+BASALT_NOINLINE void down_rows_main(const uint8_t* w0, size_t row_bytes, int npairs, const TokPair512* const* tk,
                                     float* const* out, int r0, int r1) {
     static_assert(R >= 1 && R <= 4 && R * NT <= 16, "accumulators fit the 32 ZMM registers with the decoded row");
     const __m512i values_u8 = _mm512_broadcast_i32x4(_mm_load_si128((const __m128i*) kValuesU8));
@@ -259,11 +314,10 @@ BASALT_NOINLINE void down_rows_main(const uint8_t* w0, size_t row_bytes, int npa
                 if constexpr (R >= 3) _mm_prefetch((const char*) (pf2 + 2 * ip), _MM_HINT_T0);
                 if constexpr (R >= 4) _mm_prefetch((const char*) (pf3 + 2 * ip), _MM_HINT_T0);
             }
-            const TokPair512* tk = tb + (size_t) ip * NT;
             if constexpr (NT == 1) {
-                const __m512i a = tk[0].a;
-                const __m512i seed = tk[0].seed;
-                const __m512 d = tk[0].d;
+                const __m512i a = tk[0][ip].a;
+                const __m512i seed = tk[0][ip].seed;
+                const __m512 d = tk[0][ip].d;
                 {
                     const DecPair dp = decode_pair(p0 + 2 * ip, values_u8, m4b, hi_half, hi_nibble);
                     acc0.v0 = _mm512_fmadd_ps(_mm512_mul_ps(d, dp.ws), _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(seed, dp.wu, a)), acc0.v0);
@@ -281,10 +335,10 @@ BASALT_NOINLINE void down_rows_main(const uint8_t* w0, size_t row_bytes, int npa
                     acc3.v0 = _mm512_fmadd_ps(_mm512_mul_ps(d, dp.ws), _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(seed, dp.wu, a)), acc3.v0);
                 }
             } else {
-                acc0.fma_pair(decode_pair(p0 + 2 * ip, values_u8, m4b, hi_half, hi_nibble), tk);
-                if constexpr (R >= 2) acc1.fma_pair(decode_pair(p1 + 2 * ip, values_u8, m4b, hi_half, hi_nibble), tk);
-                if constexpr (R >= 3) acc2.fma_pair(decode_pair(p2 + 2 * ip, values_u8, m4b, hi_half, hi_nibble), tk);
-                if constexpr (R >= 4) acc3.fma_pair(decode_pair(p3 + 2 * ip, values_u8, m4b, hi_half, hi_nibble), tk);
+                acc0.fma_pair(decode_pair(p0 + 2 * ip, values_u8, m4b, hi_half, hi_nibble), tk, ip);
+                if constexpr (R >= 2) acc1.fma_pair(decode_pair(p1 + 2 * ip, values_u8, m4b, hi_half, hi_nibble), tk, ip);
+                if constexpr (R >= 3) acc2.fma_pair(decode_pair(p2 + 2 * ip, values_u8, m4b, hi_half, hi_nibble), tk, ip);
+                if constexpr (R >= 4) acc3.fma_pair(decode_pair(p3 + 2 * ip, values_u8, m4b, hi_half, hi_nibble), tk, ip);
             }
         }
         float res[R][kMaxT];
@@ -302,18 +356,18 @@ void down_rows(const uint8_t* w0, size_t row_bytes, int n, const void* const* ac
     const block_q8_0* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_0*) act[t];
     const int npairs = n / (2 * QK_MXFP4);
-    TokPair512* tb = tok_buf();
-    prep_tokens<NT>(y, npairs, tb);
+    const TokPair512* tk[NT];
+    prep_tokens<NT>(y, npairs, tk);
     // R rows a pass (4 for up to 4 tokens, else 2), prefetching 2*R rows ahead into L1.
     constexpr int R = NT <= 4 ? 4 : 2;
     const int n_main = ((r1 - r0) / R) * R;
-    if (n_main > 0) down_rows_main<R, NT>(w0, row_bytes, npairs, tb, out, r0, r1);
+    if (n_main > 0) down_rows_main<R, NT>(w0, row_bytes, npairs, tk, out, r0, r1);
     int r = r0 + n_main;
     float res[2][kMaxT];
     const auto row = [&](int i) { return (const block_mxfp4*) (w0 + (size_t) i * row_bytes); };
     for (; r + 2 <= r1; r += 2) {
         const block_mxfp4* w[2] = {row(r), row(r + 1)};
-        rows_dot<2, NT>(w, npairs, tb, res);
+        rows_dot<2, NT>(w, npairs, tk, res);
         for (int t = 0; t < NT; ++t) {
             out[t][r] = res[0][t];
             out[t][r + 1] = res[1][t];
@@ -321,7 +375,7 @@ void down_rows(const uint8_t* w0, size_t row_bytes, int n, const void* const* ac
     }
     if (r < r1) {
         const block_mxfp4* w[1] = {row(r)};
-        rows_dot<1, NT>(w, npairs, tb, res);
+        rows_dot<1, NT>(w, npairs, tk, res);
         for (int t = 0; t < NT; ++t) out[t][r] = res[0][t];
     }
 }
@@ -637,6 +691,54 @@ void mxfp4_512_sparse_down_rows(const uint8_t* w_colmajor, int n_embd, int n_ff,
                 case 5: sparse_down_64<5>(w_colmajor, n_embd, n_ff, f, o, r0, r1); break;
                 default: sparse_down_64<6>(w_colmajor, n_embd, n_ff, f, o, r0, r1); break;
             }
+        }
+    }
+}
+
+void mxfp4_512_relu2_cap(float* const* ff, int nt, int r0, int r1, float cap) noexcept {
+    if (nt <= 0 || r0 >= r1) return;
+    const __m512 v_zero = _mm512_setzero_ps();
+    const __m512 v_cap = _mm512_set1_ps(cap);
+    const __m512 v_inv_cap = _mm512_set1_ps(1.0f / cap);
+    const __m512 v_clamp = _mm512_set1_ps(7.9053111f);
+    const __m512 a13 = _mm512_set1_ps(-2.76076847742355e-16f);
+    const __m512 a11 = _mm512_set1_ps(2.00018790482477e-13f);
+    const __m512 a9 = _mm512_set1_ps(-8.60467152213735e-11f);
+    const __m512 a7 = _mm512_set1_ps(5.12229709037114e-08f);
+    const __m512 a5 = _mm512_set1_ps(1.48572235717979e-05f);
+    const __m512 a3 = _mm512_set1_ps(6.37261928875436e-04f);
+    const __m512 a1 = _mm512_set1_ps(4.89352455891786e-03f);
+    const __m512 b6 = _mm512_set1_ps(1.19825839466702e-06f);
+    const __m512 b4 = _mm512_set1_ps(1.18534705686654e-04f);
+    const __m512 b2 = _mm512_set1_ps(2.26843463243900e-03f);
+    const __m512 b0 = _mm512_set1_ps(4.89352518554385e-03f);
+
+    const auto eval16 = [&](__m512 x) -> __m512 {
+        const __mmask16 le0 = _mm512_cmp_ps_mask(x, v_zero, _CMP_LE_OQ);
+        // Clamp second operand z so x86 vminps preserves NaNs verbatim.
+        const __m512 z = _mm512_min_ps(v_clamp, _mm512_mul_ps(x, v_inv_cap));
+        const __m512 z2 = _mm512_mul_ps(z, z);
+        __m512 num = _mm512_fmadd_ps(a13, z2, a11);
+        num = _mm512_fmadd_ps(num, z2, a9);
+        num = _mm512_fmadd_ps(num, z2, a7);
+        num = _mm512_fmadd_ps(num, z2, a5);
+        num = _mm512_fmadd_ps(num, z2, a3);
+        num = _mm512_fmadd_ps(num, z2, a1);
+        num = _mm512_mul_ps(num, z);
+        __m512 den = _mm512_fmadd_ps(b6, z2, b4);
+        den = _mm512_fmadd_ps(den, z2, b2);
+        den = _mm512_fmadd_ps(den, z2, b0);
+        const __m512 v = _mm512_mask_mov_ps(_mm512_mul_ps(v_cap, _mm512_div_ps(num, den)), le0, v_zero);
+        return _mm512_mul_ps(v, v);
+    };
+
+    for (int t = 0; t < nt; ++t) {
+        float* p = ff[t];
+        int r = r0;
+        for (; r + 16 <= r1; r += 16) _mm512_storeu_ps(p + r, eval16(_mm512_loadu_ps(p + r)));
+        if (r < r1) {
+            const __mmask16 m = (__mmask16) ((1u << (r1 - r)) - 1u);
+            _mm512_mask_storeu_ps(p + r, m, eval16(_mm512_maskz_loadu_ps(m, p + r)));
         }
     }
 }

@@ -39,4 +39,7 @@ void mxfp4_permute_down_colmajor(uint8_t* down_blob, int n_embd, int n_ff);
 void mxfp4_512_sparse_down_rows(const uint8_t* w_colmajor, int n_embd, int n_ff, const float* const* ff, int nt,
                                 float* const* out, int r0, int r1);
 
+/// In-place clamped squared ReLU: ff[t][r] = (x <= 0 ? 0 : cap * tanh(x / cap))^2 for r in [r0, r1), preserving NaNs.
+void mxfp4_512_relu2_cap(float* const* ff, int nt, int r0, int r1, float cap) noexcept;
+
 }  // namespace basalt::kernels::cpu

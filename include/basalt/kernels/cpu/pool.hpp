@@ -389,6 +389,7 @@ private:
     int split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int n, double& gu_share);
     // a started batch: its epoch, tasks (0: none), experts, gate/up share and start
     uint32_t pend_epoch_ = 0;
+    uint64_t act_epoch_ = 0;
     int pend_tasks_ = 0, pend_n_ = 0;
     double pend_gu_share_ = 0;
     std::chrono::steady_clock::time_point pend_t0_{};

@@ -474,6 +474,7 @@ void ExpertPool::drain(int id, uint32_t epoch) {
     // A late worker can see a newer mode, but its old epoch cannot claim a new job.
     // Acquire the group map too, since drain_groups reads it before the first claim.
     const int mode = mode_.load(std::memory_order_acquire);
+    const NativeActEpochScope act_scope((mode == 8 || mode == 9) ? act_epoch_ : 0);
     if (mode == 9) {
         drain_groups(id, epoch);
         return;
@@ -644,6 +645,7 @@ void ExpertPool::run_phase(int mode, int n_tasks) {
 int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int nb, double& gu_share) {
     mjobs_ = jobs;
     nfmt_ = &f;
+    ++act_epoch_;
     if (f.down_sectors && !sector_plans_tried_ && cpu_avx512_ok()) {
         sector_plans_tried_ = true;
         // If memory is tight, native_down_rows can still read the resident layout directly.
@@ -684,6 +686,11 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
         fused_gu_parts_ = (std::min)((int) f.n_ff, (std::max)(1, (int) std::lround(tpt * threads * gu_share / nb)));
         fused_d_gran_ = (f.n_embd % 128 == 0) ? 128 : 64;
         fused_d_parts_ = (std::max)(1, (int) f.n_embd / fused_d_gran_);
+    }
+    if (!any_exl3 && (f.sparse_down || f.relu2_cap > 0.f) && f.n_ff % 16 == 0) {
+        // Align gateless intermediate slices to a 64-byte cache line (16 floats) to avoid false sharing and vector tails.
+        fused_gu_gran_ = 16;
+        fused_gu_parts_ = (std::min)(fused_gu_parts_, (int) f.n_ff / fused_gu_gran_);
     }
     if (any_exl3) {
         fused_gu_gran_ = (any_stq && f.n_ff % 32 == 0) ? 32 : 16;

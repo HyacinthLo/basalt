@@ -194,4 +194,55 @@ void mxfp4_256_sparse_down_rows(const uint8_t* w_colmajor, int n_embd, int n_ff,
     }
 }
 
+void mxfp4_256_relu2_cap(float* const* ff, int nt, int r0, int r1, float cap) noexcept {
+    if (nt <= 0 || r0 >= r1) return;
+    const __m256 v_zero = _mm256_setzero_ps();
+    const __m256 v_cap = _mm256_set1_ps(cap);
+    const __m256 v_inv_cap = _mm256_set1_ps(1.0f / cap);
+    const __m256 v_clamp = _mm256_set1_ps(7.9053111f);
+    const __m256 a13 = _mm256_set1_ps(-2.76076847742355e-16f);
+    const __m256 a11 = _mm256_set1_ps(2.00018790482477e-13f);
+    const __m256 a9 = _mm256_set1_ps(-8.60467152213735e-11f);
+    const __m256 a7 = _mm256_set1_ps(5.12229709037114e-08f);
+    const __m256 a5 = _mm256_set1_ps(1.48572235717979e-05f);
+    const __m256 a3 = _mm256_set1_ps(6.37261928875436e-04f);
+    const __m256 a1 = _mm256_set1_ps(4.89352455891786e-03f);
+    const __m256 b6 = _mm256_set1_ps(1.19825839466702e-06f);
+    const __m256 b4 = _mm256_set1_ps(1.18534705686654e-04f);
+    const __m256 b2 = _mm256_set1_ps(2.26843463243900e-03f);
+    const __m256 b0 = _mm256_set1_ps(4.89352518554385e-03f);
+
+    const auto eval8 = [&](__m256 x) -> __m256 {
+        const __m256 le0 = _mm256_cmp_ps(x, v_zero, _CMP_LE_OQ);
+        // Clamp second operand z so x86 vminps preserves NaNs verbatim.
+        const __m256 z = _mm256_min_ps(v_clamp, _mm256_mul_ps(x, v_inv_cap));
+        const __m256 z2 = _mm256_mul_ps(z, z);
+        __m256 num = _mm256_fmadd_ps(a13, z2, a11);
+        num = _mm256_fmadd_ps(num, z2, a9);
+        num = _mm256_fmadd_ps(num, z2, a7);
+        num = _mm256_fmadd_ps(num, z2, a5);
+        num = _mm256_fmadd_ps(num, z2, a3);
+        num = _mm256_fmadd_ps(num, z2, a1);
+        num = _mm256_mul_ps(num, z);
+        __m256 den = _mm256_fmadd_ps(b6, z2, b4);
+        den = _mm256_fmadd_ps(den, z2, b2);
+        den = _mm256_fmadd_ps(den, z2, b0);
+        const __m256 v = _mm256_blendv_ps(_mm256_mul_ps(v_cap, _mm256_div_ps(num, den)), v_zero, le0);
+        return _mm256_mul_ps(v, v);
+    };
+
+    for (int t = 0; t < nt; ++t) {
+        float* p = ff[t];
+        int r = r0;
+        for (; r + 8 <= r1; r += 8) _mm256_storeu_ps(p + r, eval8(_mm256_loadu_ps(p + r)));
+        if (r < r1) {
+            alignas(32) float tmp[8] = {};
+            const int rem = r1 - r;
+            std::memcpy(tmp, p + r, (size_t) rem * sizeof(float));
+            _mm256_store_ps(tmp, eval8(_mm256_load_ps(tmp)));
+            std::memcpy(p + r, tmp, (size_t) rem * sizeof(float));
+        }
+    }
+}
+
 }  // namespace basalt::kernels::cpu

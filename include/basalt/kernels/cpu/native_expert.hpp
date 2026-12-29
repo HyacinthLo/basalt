@@ -100,4 +100,17 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
                       int r0, int r1);
 
+/// Non-zero batch tag published by ExpertPool while a layer's quantized activations remain immutable on the calling thread.
+/// Standalone callers leave the tag at zero so per-thread activation prep caches never reuse stale buffers.
+uint64_t native_act_epoch() noexcept;
+void set_native_act_epoch(uint64_t epoch) noexcept;
+
+struct NativeActEpochScope {
+    uint64_t prev = 0;
+    explicit NativeActEpochScope(uint64_t epoch) noexcept : prev(native_act_epoch()) { set_native_act_epoch(epoch); }
+    ~NativeActEpochScope() { set_native_act_epoch(prev); }
+    NativeActEpochScope(const NativeActEpochScope&) = delete;
+    NativeActEpochScope& operator=(const NativeActEpochScope&) = delete;
+};
+
 }  // namespace basalt::kernels::cpu

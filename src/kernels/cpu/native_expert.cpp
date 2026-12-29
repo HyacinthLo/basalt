@@ -381,6 +381,13 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
     quantize_act(f.d_act, h, dst, f.n_ff);
 }
 
+namespace {
+thread_local uint64_t g_native_act_epoch = 0;
+}  // namespace
+
+uint64_t native_act_epoch() noexcept { return g_native_act_epoch; }
+void set_native_act_epoch(uint64_t epoch) noexcept { g_native_act_epoch = epoch; }
+
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
     if (f.relu2_cap > 0.f) {   // gateless: the up rows as a down product over n_embd, then the squared ReLU in place
@@ -396,6 +403,18 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         u.tail = 0;
         native_down_rows(u, blob, act, nt, ff, r0, r1);
         const float c = f.relu2_cap;
+        if (std::isfinite(c)) {
+            static const bool avx512_novbmi = cpu_avx512_novbmi_ok();
+            static const bool avx2 = cpu_avx2_ok();
+            if (avx512_novbmi) {
+                mxfp4_512_relu2_cap(ff, nt, r0, r1, c);
+                return;
+            }
+            if (avx2) {
+                mxfp4_256_relu2_cap(ff, nt, r0, r1, c);
+                return;
+            }
+        }
         for (int t = 0; t < nt; ++t)
             for (int r = r0; r < r1; ++r) {
                 // The positive cap preserves the sign. A nonpositive row squares to +0 after ReLU.

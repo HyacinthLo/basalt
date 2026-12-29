@@ -38,6 +38,9 @@ void mxfp4_256_down_rows_vnni(const uint8_t* w, size_t row_bytes, int n, const v
 void mxfp4_256_sparse_down_rows(const uint8_t* w_colmajor, int n_embd, int n_ff, const float* const* ff, int nt,
                                 float* const* out, int r0, int r1);
 
+/// In-place clamped squared ReLU matching mxfp4_512_relu2_cap bit for bit.
+void mxfp4_256_relu2_cap(float* const* ff, int nt, int r0, int r1, float cap) noexcept;
+
 #else
 
 inline bool mxfp4_256_fits(int, int) noexcept { return false; }
@@ -51,6 +54,7 @@ inline void mxfp4_256_gu_rows_vnni(const uint8_t*, size_t, size_t, int, const Sw
 inline void mxfp4_256_down_rows_base(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {}
 inline void mxfp4_256_down_rows_vnni(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {}
 inline void mxfp4_256_sparse_down_rows(const uint8_t*, int, int, const float* const*, int, float* const*, int, int) {}
+inline void mxfp4_256_relu2_cap(float* const*, int, int, int, float) noexcept {}
 
 #endif
 
