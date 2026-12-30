@@ -82,4 +82,20 @@ bool compute_as_landed(Job* jobs, int* job_miss, int n, const bool* reading, boo
     return more == 0;
 }
 
+// Coordinates settling and host-table publication between consecutive decode windows.
+// When a preceding window may still be in flight, fences it via `sync_window`:
+// - before `settle` whenever `sync_before_settle` is true (file-backed `reads_open` or peer cards), and
+// - before `publish` whenever `has_changes()` is true (preventing host writes to `residency.on_card`,
+//   `blob`, `on_peer`, `peer_card`, and pinned `h_tab` while the prior window's doorbell thread or DMA reads them).
+// When `sync_before_settle` is false and `has_changes()` is false, no fence runs so unchanged windows stay pipelined.
+template <class SyncWindow, class Settle, class HasChanges, class Publish>
+bool ready_and_place_ordered(bool sync_before_settle, SyncWindow&& sync_window, Settle&& settle,
+                             HasChanges&& has_changes, Publish&& publish, std::string& err) {
+    if (sync_before_settle && !sync_window(err)) return false;
+    if (!settle(err)) return false;
+    if (!has_changes()) return true;
+    if (!sync_window(err)) return false;
+    return publish(err);
+}
+
 }  // namespace basalt::models::mistral5

@@ -66,6 +66,7 @@ struct TierExperts::Impl {
     int32_t* d_log = nullptr;
     int32_t* h_log = nullptr;
     int log_rows = 0;
+    bool log_synced = false;
     std::vector<uint64_t> before;        // [pairs] the recency of a layer's distinct choices before their lookup
     std::vector<uint8_t> row_kept;       // [rows_cap] the pending window's rows its sessions kept (0 until they settle)
     int layers_per_event = 1;
@@ -245,6 +246,25 @@ struct TierExperts::Impl {
 
     size_t tab_n() const { return (size_t) n_layers * n_expert; }
 
+    bool sync_pending_window(std::string& err, const char* what) {
+        if (log_rows <= 0 || log_synced) return true;
+        if (const cudaError_t ce = core::window_sync::host_sync(log_done); ce != cudaSuccess) {
+            err = std::string(what) + ": " + cudaGetErrorString(ce);
+            return false;
+        }
+        log_synced = true;
+        return true;
+    }
+
+    bool tables_unchanged(bool window) const {
+        if (!window || !tables || tier->tier_failed() || !same_backing()) return false;
+        const auto& res = tier->residency_table();
+        const auto& ram = tier->ram_table();
+        const bool check_ram = !tier->visit_reads();
+        return res.size() == tab_n() && seen_res.size() == res.size() && res == seen_res &&
+               (!check_ram || (ram.size() == tab_n() && seen_ram.size() == ram.size() && ram == seen_ram));
+    }
+
     // The tier's placement into the tables; false when an expert has no place at all.
     bool place(cudaStream_t stream, std::string& err, bool window = false) {
         if (tier->tier_failed()) {
@@ -260,6 +280,15 @@ struct TierExperts::Impl {
                                  res.size() == tab_n() && seen_res.size() == res.size() &&
                                  (!check_ram || (ram.size() == tab_n() && seen_ram.size() == ram.size()));
         if (incremental && res == seen_res && (!check_ram || ram == seen_ram)) return true;
+        // Back-to-back unsynced decode windows (e.g. prompt tails or decode-window fallback) can still be
+        // executing on `stream` and the doorbell thread when `tier->settle()` returns early (refill copies
+        // or layers without queued promotions do not wait on every merge event). Fence the prior window
+        // before mutating `residency.on_card`, `blob`, `on_peer`, `peer_card`, or pinned `h_tab`.
+        if (!sync_pending_window(err, "mistral5: preceding window fence")) {
+            tables = false;
+            residency.fail();
+            return false;
+        }
         bool changed = !tables;
         size_t next_on_card = residency.begin_refresh(incremental);
         tables = false;   // a failed rebuild or upload must force a full write on retry
@@ -326,12 +355,29 @@ struct TierExperts::Impl {
 
     // The copies the window before carried land and the tables take them.
     bool ready(cudaStream_t stream, std::string& err, bool window = false, bool drain_restore = true) {
-        if (tier->reads_open() && !tier->await_reads(err)) {
-            fail(err);
-            return false;
-        }
-        tier->settle(drain_restore);
-        return place(stream, err, window);
+        const bool sync_before_settle = log_rows > 0 && (tier->reads_open() || !tier->peers().empty());
+        return ready_and_place_ordered(
+            sync_before_settle,
+            [&](std::string& e) {
+                if (!sync_pending_window(e, "mistral5: preceding window fence")) {
+                    tables = false;
+                    residency.fail();
+                    fail(e);
+                    return false;
+                }
+                return true;
+            },
+            [&](std::string& e) {
+                if (tier->reads_open() && !tier->await_reads(e)) {
+                    fail(e);
+                    return false;
+                }
+                tier->settle(drain_restore);
+                return true;
+            },
+            [&] { return !tables_unchanged(window); },
+            [&](std::string& e) { return place(stream, e, window); },
+            err);
     }
 
     void remember() {
@@ -368,10 +414,7 @@ struct TierExperts::Impl {
     bool learn(std::string& err, bool wait_merge) {
         if (log_rows <= 0) return true;
         // Consecutive prompt windows need not sync between launches. Wait only for the preceding read-back.
-        if (const cudaError_t ce = core::window_sync::host_sync(log_done); ce != cudaSuccess) {
-            err = std::string("choice log fence: ") + cudaGetErrorString(ce);
-            return false;
-        }
+        if (!sync_pending_window(err, "choice log fence")) return false;
         const int n = log_rows * k;
         const bool refill = tier->reads_open();
         tier->begin_token(log_rows);
@@ -412,6 +455,7 @@ struct TierExperts::Impl {
             [&](std::string& e) { return tier->await_reads(e); }, err);
         if (!ok) return false;
         log_rows = 0;
+        log_synced = false;
         return true;
     }
 };
@@ -665,6 +709,7 @@ void TierExperts::end_window(int rows, cudaStream_t stream) {
         return;
     }
     p.log_rows = rows;
+    p.log_synced = false;
     p.log_copies = p.copies.ready();
     std::fill(p.row_kept.begin(), p.row_kept.end(), (uint8_t) 0);
     if (const cudaError_t ce = cudaMemcpyAsync(p.h_log, p.d_log, p.log_bytes(rows), cudaMemcpyDeviceToHost, stream);

@@ -361,6 +361,147 @@ void test_visit_jobs(const std::vector<std::vector<int>>& lands, const std::vect
     check(ran == want && there, "each job runs once, from its expert's place, when the expert is there");
 }
 
+// 8. Window table publication fences any preceding unsynced window before mutating host doorbell metadata or pinned h_tab,
+//    and before settle() when file-backed reads or peers are active, while keeping unchanged windows pipelined.
+void test_ready_and_place_ordering() {
+    using basalt::models::mistral5::ready_and_place_ordered;
+    // 8a. Unchanged VRAM+RAM window: stays pipelined (0 syncs, 0 publishes).
+    {
+        std::vector<std::string> ev;
+        std::string err;
+        bool synced = false;
+        const bool ok = ready_and_place_ordered(
+            /*sync_before_settle=*/false,
+            [&](std::string&) {
+                if (!synced) {
+                    ev.push_back("sync");
+                    synced = true;
+                }
+                return true;
+            },
+            [&](std::string&) {
+                ev.push_back("settle");
+                return true;
+            },
+            [] { return false; },
+            [&](std::string&) {
+                ev.push_back("publish");
+                return true;
+            },
+            err);
+        check(ok && ev == std::vector<std::string>{"settle"}, "unchanged pipelined window skips fence and publish");
+    }
+    // 8b. Changed VRAM+RAM window (e.g. refill/promotion landed): settle -> sync -> publish, idempotent sync.
+    {
+        std::vector<std::string> ev;
+        std::string err;
+        int phys_syncs = 0;
+        bool synced = false;
+        auto do_sync = [&](std::string&) {
+            if (!synced) {
+                ++phys_syncs;
+                ev.push_back("sync");
+                synced = true;
+            }
+            return true;
+        };
+        const bool ok = ready_and_place_ordered(
+            /*sync_before_settle=*/false, do_sync,
+            [&](std::string&) {
+                ev.push_back("settle");
+                return true;
+            },
+            [] { return true; },
+            [&](std::string& e) {
+                if (!do_sync(e)) return false;
+                ev.push_back("publish");
+                return true;
+            },
+            err);
+        check(ok && phys_syncs == 1 && ev == std::vector<std::string>{"settle", "sync", "publish"},
+              "changed window fences preceding window strictly before mutating host tables (single physical sync)");
+    }
+    // 8c. File-backed or peer window: fences BEFORE settle and skips duplicate sync before publish.
+    {
+        std::vector<std::string> ev;
+        std::string err;
+        int phys_syncs = 0;
+        bool synced = false;
+        const bool ok = ready_and_place_ordered(
+            /*sync_before_settle=*/true,
+            [&](std::string&) {
+                if (!synced) {
+                    ++phys_syncs;
+                    ev.push_back("sync");
+                    synced = true;
+                }
+                return true;
+            },
+            [&](std::string&) {
+                ev.push_back("settle");
+                return true;
+            },
+            [] { return true; },
+            [&](std::string&) {
+                ev.push_back("publish");
+                return true;
+            },
+            err);
+        check(ok && phys_syncs == 1 && ev == std::vector<std::string>{"sync", "settle", "publish"},
+              "file/peer window fences before settle with a single physical sync");
+    }
+    // 8d. Failed fence before publish blocks host table mutation and surfaces error.
+    {
+        std::vector<std::string> ev;
+        std::string err;
+        const bool ok = ready_and_place_ordered(
+            /*sync_before_settle=*/false,
+            [&](std::string& e) {
+                ev.push_back("sync_fail");
+                e = "mistral5: preceding window fence: launch failure";
+                return false;
+            },
+            [&](std::string&) {
+                ev.push_back("settle");
+                return true;
+            },
+            [] { return true; },
+            [&](std::string&) {
+                ev.push_back("publish");
+                return true;
+            },
+            err);
+        check(!ok && ev == std::vector<std::string>{"settle", "sync_fail"} &&
+                  err == "mistral5: preceding window fence: launch failure",
+              "failed fence blocks publish and surfaces error");
+    }
+    // 8e. Failed fence before settle (file/peer) blocks both settle and publish.
+    {
+        std::vector<std::string> ev;
+        std::string err;
+        const bool ok = ready_and_place_ordered(
+            /*sync_before_settle=*/true,
+            [&](std::string& e) {
+                ev.push_back("sync_fail");
+                e = "mistral5: preceding window fence: launch failure";
+                return false;
+            },
+            [&](std::string&) {
+                ev.push_back("settle");
+                return true;
+            },
+            [] { return true; },
+            [&](std::string&) {
+                ev.push_back("publish");
+                return true;
+            },
+            err);
+        check(!ok && ev == std::vector<std::string>{"sync_fail"} &&
+                  err == "mistral5: preceding window fence: launch failure",
+              "failed pre-settle fence blocks both settle and publish");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -376,6 +517,7 @@ int main() {
     test_visit_jobs({{0, 1, 2, 3, 4, 5}}, {{0, 1, 2, 3, 4, 5, 6, 7}}, "with no expert in RAM the first run waits");
     test_visit_jobs({}, {{0, 1, 2, 3, 4, 5, 6, 7}}, "with every expert in RAM one run computes them all");
     test_visit_jobs({{4}, {~2}}, {{0, 1, 2, 4, 6, 7}, {5}}, "a failed read is reported and its expert not computed");
+    test_ready_and_place_ordering();
     std::printf("mistral5_experts_learn_test: %s\n", g_fail ? "FAILED" : "ok");
     return g_fail ? 1 : 0;
 }
