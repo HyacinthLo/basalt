@@ -182,12 +182,15 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   the conversation needs it (a peer primary only when its card supports lazy VMM backing for the KV array). The
   engine checks that the full context fits at startup. Fixed placements and expert homes still reserve the full amount.
   Extra copies can speed up decode, but reclaiming their space for a long prompt can delay the first token.
-- **Host KV (`--kv-resident host`):** keeps the small indexer keys in VRAM and backs the larger SDSA KV rows in pinned host
-  RAM mapped via NVIDIA host NUMA VMM, staging them incrementally during prompt prefill. At `--max-context 1048576` with
-  `--kv fp8`, this moves `5.12 GiB` (`5,248 MiB`) of KV rows to host RAM on Nano (with MTP; `4.12 GiB` without MTP) and
-  `7.19 GiB` (`7,360 MiB`) on Flash (keeping `1,872 MiB` of indexer keys plus fixed slot state in VRAM), freeing VRAM
-  for more resident expert homes. Tradeoff: reads over PCIe add latency during long-context prefill and decode, so use
-  it when you need more VRAM for experts or longer contexts rather than peak single-slot speed.
+- **Host KV (`--kv-resident host`):** single-card mode only (not `--gpu-mode peer` or `tensor`); keeps the small indexer
+  keys in VRAM and backs the larger SDSA KV rows in host NUMA VMM (or mapped pinned host memory when host NUMA VMM is
+  unavailable), staging them incrementally during prompt prefill and caching hot attended rows in a fixed GPU CLOCK slot
+  pool (`SdsaKvStream`: `163.4 MiB` total across the 13 sparse attention layers on Flash with MTP) during decode, with
+  bitwise-exact attention output against VRAM KV. At `--max-context 1048576` with `--kv fp8`, this moves `5.12 GiB`
+  (`5,248 MiB`) of KV rows to host RAM on Nano (with MTP; `4.12 GiB` without MTP) and `7.19 GiB` (`7,360 MiB`) on Flash
+  (keeping `1,872 MiB` of aligned indexer keys, the `163.4 MiB` CLOCK pool, and fixed slot state in VRAM), preserving `+19`
+  resident expert homes per layer on a 96 GiB card (`154` vs `135`). At short context (`< 7K`) VRAM KV holds more dynamic
+  expert copy slots, while at deep context (`131K`) `--kv-resident host` matches or edges out `256K` VRAM KV on decode.
 - **Reserve:** 512 MiB of the card stay free beside the copies (`--vram-reserve-mib`), for the kernels loaded at their
   first launch, the prompt products' pools and the graphs. When RAM holds all experts and only some copies fit back
   after a prompt, the tier leaves room for kernel modules without reserving the session a second time.
@@ -312,10 +315,14 @@ lookups itself. That takes more RAM (the start line "RAM expert tier" gives it);
   copy takes up to 15 tokens. The model verifies every token and keeps only the matching prefix. Sampling and
   grammars keep the ordinary window.
 - `--kv fp8|int8`: the attention cache's rows (default fp8).
+- `--kv-resident 0|host`: keep sparse attention KV rows in VRAM (`0`, default) or in host RAM (`host`, single card only)
+  backed by the GPU CLOCK slot cache (`SdsaKvStream`).
 - `--diag-tensor-link host|p2p`: with `--gpu-mode tensor`, the link the two cards' sums use (default: P2P when both cards
   have peer access, else host memory).
 
 ## Speed
+
+### Mistral 5 Nano 95B
 
 `basalt-bench`, `--kv int8`, `--seed 1`, the default `--max-context`, one request at a time, each row a cold engine (the mean of
 two runs). RTX 5090 at 400 W alone, and with an RTX 5060 Ti at 180 W as a peer (`--gpu 0,1 --gpu-mode peer`).
@@ -340,3 +347,30 @@ read. Drafted conversation rows move by about 5% between two runs.
 
 The 5060 Ti alone (`--gpu 1`, same flags) decodes 87 / 86 / 87 tok/s without the drafter and 115 / 503 / 109 with it, and reads a
 16K prompt at 5,627 tok/s.
+
+### Mistral 5 Flash 422B (single 96 GiB card)
+
+`basalt-bench`, `--kv fp8` (default), `--seed 1`, `--spec 4` (MTP default), one request at a time, cold engine per row, on one
+RTX PRO 6000 Blackwell Server Edition (96 GiB, 600 W, CUDA 13.0) with an AMD EPYC 9B45 (24c/48t Zen 5 AVX-512, 23 active pool
+workers) and all off-card experts in RAM (`0` file spill). `256K` VRAM KV is the mean of two runs; the two `1M` rows are single
+runs.
+
+Decode, tok/s:
+
+| Context & KV | Resident experts (homes + copies) | Conversation | Structured output | Prose |
+| --- | --- | ---: | ---: | ---: |
+| `256K` VRAM KV | `153` + `1,369` (`190/512`) | 115.0 | 519.6 | 121.8 |
+| `1M` VRAM KV | `135` + `1,998` (`189/512`) | 115.0 | 530.7 | 117.3 |
+| `1M` Host KV (`--kv-resident host`) | `154` + `1,332` (`190/512`) | 119.3 | 531.7 | 116.7 |
+
+Prompt read, engine tok/s (same tool and flags):
+
+| Context & KV | 4K tokens | 16K tokens | 64K tokens | 128K tokens |
+| --- | ---: | ---: | ---: | ---: |
+| `256K` VRAM KV | 3,008 | 7,384 | 7,907 | 7,729 |
+| `1M` VRAM KV | 2,901 | 7,432 | 7,893 | — |
+| `1M` Host KV (`--kv-resident host`) | 2,884 | 6,111 | 6,344 | 4,834 |
+
+At `131,072` tokens of greedy prompt context (`115` generated tokens), `1M --kv-resident host` decodes at `91.3 tok/s`
+(`1,260 ms`, `79.9%` VRAM expert hit) versus `90.3 tok/s` (`1,274 ms`, `79.4%` hit) on `256K` VRAM KV, with `115/115`
+identical tokens.
