@@ -165,7 +165,8 @@ public:
     /// Borrows a contiguous slot-aligned tail of `ext_` as temporary prompt scratch without freeing `ext_`.
     bool can_lend_ext() const;
     int most_off_without_ext(int main_layers) const;
-    bool lend_ext(uint64_t base_need, int main_layers, uint64_t slot_bytes, int stage_cap = 0);
+    bool lend_ext(uint64_t base_need, int main_layers, uint64_t slot_bytes, int stage_cap = 0,
+                  const std::function<uint64_t(uint64_t loan, int64_t stage_n)>& spill_bytes = {});
     uint64_t lent_bytes() const { return lent_bytes_ + ext_lent_bytes_; }
     uint64_t ext_lent_bytes() const { return ext_lent_bytes_; }
     uint8_t* lent_data() { return ext_lent_bytes_ ? ext_.device_slot(0) + (ext_.bytes() - ext_lent_bytes_) : lent_bytes_ ? cache_.device_slot(0) + (cache_.mapped_bytes() - lent_bytes_) : nullptr; }

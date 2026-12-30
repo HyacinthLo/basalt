@@ -225,7 +225,8 @@ int ExpertTier::most_off_without_ext(int main_layers) const {
     return most;
 }
 
-bool ExpertTier::lend_ext(uint64_t base_need, int main_layers, uint64_t slot_bytes, int stage_cap) {
+bool ExpertTier::lend_ext(uint64_t base_need, int main_layers, uint64_t slot_bytes, int stage_cap,
+                          const std::function<uint64_t(uint64_t loan, int64_t stage_n)>& spill_bytes) {
     if (!can_lend_ext() || slot_bytes == 0) return false;
     uint64_t free_b = 0, total_b = 0;
     std::string why;
@@ -277,19 +278,18 @@ bool ExpertTier::lend_ext(uint64_t base_need, int main_layers, uint64_t slot_byt
         }
         const int64_t stage_K = stage_cap > 0 ? std::min<int64_t>(most_K, stage_cap) : most_K;
         const uint64_t staging_K = 2ull * (uint64_t) stage_K * slot_bytes;
-        const uint64_t total_need_K = base_need + staging_K;
         const uint64_t min_contig_K = stage_K > 0 ? staging_K + kStageRoom : 0;
-        const uint64_t avail = free_b + loan > free_floor_ ? free_b + loan - free_floor_ : 0;
-        const uint64_t beside = avail > loan ? avail - loan : 0;
-        const uint64_t need_K =
-            beside + free_floor_ >= min_contig_K ? total_need_K : std::max(total_need_K, beside + min_contig_K);
-        if (avail >= need_K) {
-            best_K = K;
-            best_loan = loan;
-            best_guard_off = guard_off;
-            best_keep = keep;
-            break;
-        }
+        if (!core::policy::ext_lend_cut_fits(free_b, free_floor_, loan, base_need, staging_K, min_contig_K))
+            continue;
+        if (spill_bytes &&
+            !core::policy::ext_lend_cut_fits(free_b, free_floor_, loan, base_need, staging_K, min_contig_K,
+                                             spill_bytes(loan, stage_K)))
+            continue;
+        best_K = K;
+        best_loan = loan;
+        best_guard_off = guard_off;
+        best_keep = keep;
+        break;
     }
     if (best_K < 0) return false;
 

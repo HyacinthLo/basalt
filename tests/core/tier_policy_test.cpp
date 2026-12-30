@@ -838,6 +838,66 @@ int main() {
         // Extreme shortage yields 0.
         CHECK(peer_share_tune_budget(100 * MiB, 200 * MiB, 600 * MiB, acc_keep, 0) == 0);
     }
+    // ext_lend_cut_fits: rejects cuts whose spilled non-loan allocations exceed free VRAM above free_floor
+    // (cross-region straddling regression: Flash 422B nsys 16K and 1M VRAM pp16384).
+    {
+        constexpr uint64_t MiB = 1ull << 20;
+        constexpr uint64_t kFloor = 512 * MiB;
+        constexpr uint64_t kSlot = 11698176ull;
+        constexpr uint64_t kStageRoom = 32 * MiB;
+        // Exact nsys 16K straddling shape: free=1360 MiB (beside=848 MiB), loan=11612 MiB, staging=7832 MiB.
+        // Without spill check, total avail=12460 >= base_need(4530)+staging(7832)=12362 passes, even when a
+        // 2115 MiB work block spills out of loan and exceeds both beside (848 MiB) and total free_b (1360 MiB).
+        const uint64_t stg_nsys = 2ull * 351ull * kSlot;
+        CHECK(ext_lend_cut_fits(1360 * MiB, kFloor, 11612 * MiB, 4530 * MiB, stg_nsys, stg_nsys + kStageRoom, 0));
+        CHECK(!ext_lend_cut_fits(1360 * MiB, kFloor, 11612 * MiB, 4530 * MiB, stg_nsys, stg_nsys + kStageRoom,
+                                 2115 * MiB));
+        // With largest-first packing (w.proj fits in loan, only 352 MiB w.routed spills), spill <= beside passes.
+        CHECK(ext_lend_cut_fits(1360 * MiB, kFloor, 11612 * MiB, 4530 * MiB, stg_nsys, stg_nsys + kStageRoom,
+                                352 * MiB));
+        // Exact 1M VRAM pp16384 straddling shape: free=1250 MiB (beside=738 MiB), loan=11827 MiB, most=368 (8211 MiB).
+        const uint64_t stg_1m = 2ull * 368ull * kSlot;
+        CHECK(ext_lend_cut_fits(1250 * MiB, kFloor, 11827 * MiB, 4251 * MiB, stg_1m, stg_1m + kStageRoom, 0));
+        CHECK(!ext_lend_cut_fits(1250 * MiB, kFloor, 11827 * MiB, 4251 * MiB, stg_1m, stg_1m + kStageRoom,
+                                 1983 * MiB));
+        CHECK(ext_lend_cut_fits(1250 * MiB, kFloor, 11827 * MiB, 4251 * MiB, stg_1m, stg_1m + kStageRoom,
+                                330 * MiB));
+        // Spill right at beside passes; one byte past beside fails so free_floor stays intact.
+        CHECK(ext_lend_cut_fits(1250 * MiB, kFloor, 11827 * MiB, 4251 * MiB, stg_1m, stg_1m + kStageRoom, 738 * MiB));
+        CHECK(!ext_lend_cut_fits(1250 * MiB, kFloor, 11827 * MiB, 4251 * MiB, stg_1m, stg_1m + kStageRoom,
+                                 738 * MiB + 1));
+        // Even when free_b < free_floor (beside == 0), zero spill passes once loan covers base + staging + floor gap.
+        CHECK(ext_lend_cut_fits(256 * MiB, kFloor, 13000 * MiB, 4530 * MiB, stg_nsys, stg_nsys + kStageRoom, 0));
+        CHECK(!ext_lend_cut_fits(256 * MiB, kFloor, 13000 * MiB, 4530 * MiB, stg_nsys, stg_nsys + kStageRoom, 1));
+        // Two-bin simulation sweep: with spill check + largest-first order, every free_b in [512, 4800] MiB picks
+        // a cut whose spilled bytes strictly fit in beside (zero OOMs across 1-chunk and 2-chunk passes).
+        const uint64_t lfd[] = {2115 * MiB, 1056 * MiB, 352 * MiB, 352 * MiB, 64 * MiB, 64 * MiB, 64 * MiB, 32 * MiB};
+        for (int extra_streams : {0, 1}) {
+            for (uint64_t free_mib = 512; free_mib <= 4800; free_mib += 64) {
+                const uint64_t fb = free_mib * MiB;
+                const uint64_t bes = fb > kFloor ? fb - kFloor : 0;
+                const uint64_t base_need = 4403 * MiB + (uint64_t) extra_streams * 1056 * MiB;
+                uint64_t chosen_loan = 0, chosen_spill = ~0ull;
+                for (uint64_t borrowed = 1; borrowed <= 1332; ++borrowed) {
+                    const uint64_t loan = borrowed * kSlot;
+                    uint64_t left = loan, spill = 0;
+                    auto take = [&](uint64_t sz) {
+                        if (sz <= left) left -= sz;
+                        else spill += sz;
+                    };
+                    take(stg_nsys + 4096);
+                    for (uint64_t b : lfd) take(b);
+                    for (int s = 0; s < extra_streams; ++s) take(1056 * MiB);
+                    if (ext_lend_cut_fits(fb, kFloor, loan, base_need, stg_nsys, stg_nsys + kStageRoom, spill)) {
+                        chosen_loan = loan;
+                        chosen_spill = spill;
+                        break;
+                    }
+                }
+                CHECK(chosen_loan > 0 && chosen_spill <= bes);
+            }
+        }
+    }
 
     if (g_fail) return 1;
     std::printf("tier_policy_test: ok\n");

@@ -228,6 +228,7 @@ private:
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
     bool issue(int l, int rows, cudaStream_t st, std::string& err);
     size_t staging_bytes() const { return banks_ * (size_t) stage_n_ * m_.stage_slot() + 4096; }
+    size_t alloc_spill_bytes(uint64_t loan, int stage_n, int pass_chunks, int tail_rows) const;
     cudaError_t alloc_all();
     bool alloc_scan_fork(bool protect, uint64_t loan_pool, uint64_t margin, uint64_t& untouched, std::string& err);
     void free_all();

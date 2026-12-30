@@ -651,4 +651,17 @@ inline uint64_t peer_share_tune_budget(uint64_t free_bytes, uint64_t base_peer, 
     return std::min(acc_budget, std::max(base_peer, grow_budget));
 }
 
+/// Whether an `ext_` prompt loan cut offering `loan` contiguous bytes beside `free_b` free VRAM (above `free_floor`)
+/// satisfies total need (`base_need + staging_bytes`), single-block staging contiguity (`min_contig`), and optional
+/// exact non-loan spill bytes (`spill_bytes <= beside`, preventing large work blocks from straddling `loan` and `free_b`).
+inline bool ext_lend_cut_fits(uint64_t free_b, uint64_t free_floor, uint64_t loan, uint64_t base_need,
+                              uint64_t staging_bytes, uint64_t min_contig, uint64_t spill_bytes = 0) {
+    const uint64_t total_need = base_need + staging_bytes;
+    const uint64_t avail = free_b + loan > free_floor ? free_b + loan - free_floor : 0;
+    const uint64_t beside = avail > loan ? avail - loan : 0;
+    const uint64_t need =
+        beside + free_floor >= min_contig ? total_need : std::max(total_need, beside + min_contig);
+    return avail >= need && spill_bytes <= beside;
+}
+
 }  // namespace basalt::core::policy

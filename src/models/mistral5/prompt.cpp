@@ -6,6 +6,7 @@
 
 #include "basalt/core/deferred_restore.hpp"
 
+#include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/card_link.hpp"
 #include "basalt/core/device_take.hpp"
 #include "basalt/core/expert_tier.hpp"
@@ -29,6 +30,7 @@
 #include <cublas_v2.h>
 
 #include <algorithm>
+#include <limits>
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
@@ -46,6 +48,32 @@ size_t input_bytes(const Geometry& g, int64_t rows, bool share) {
     const size_t dense = mx::act_bytes(rows, wide), latent = mx::act_bytes(rows, g.n_latent);
     const size_t bf = (size_t) rows * g.n_embd * sizeof(uint16_t);
     return share ? std::max({dense, latent, bf}) : dense + latent + bf;
+}
+
+void lay_prompt_meta(const Geometry& g, int64_t R, int64_t P, size_t blas_ws_bytes, PromptBuffers& b, Work& wk,
+                     bool& rok, bool& alias_out, uint16_t*& r_act, uint16_t*& act, uint16_t*& o_act, int32_t*& b1,
+                     int32_t*& k1, ExpertBufs& eb, const void**& up, const void**& dn, void*& bws) {
+    const auto a = [&](size_t sz) { return b.take(sz, rok); };
+    const int64_t width = std::max<int64_t>(g.n_embd, (int64_t) g.n_head * g.head_dim);
+    const size_t half = (size_t) R * g.n_embd * sizeof(uint16_t);
+    alias_out = rok && wk.latn == wk.xr && 2 * g.gdp.out_cols() <= g.n_embd && mx::act_bytes(R, width) <= half &&
+                input_bytes(g, R, true) <= 2 * half;
+    if (alias_out) {
+        r_act = reinterpret_cast<uint16_t*>(wk.routed);
+        act = reinterpret_cast<uint16_t*>(wk.upd);
+        o_act = reinterpret_cast<uint16_t*>(wk.xa) + R * g.n_embd;
+    } else {
+        r_act = act = o_act = (uint16_t*) a(input_bytes(g, R, true));
+    }
+    b1 = (int32_t*) a(8), k1 = (int32_t*) a(8);
+    eb.sort_scr = a(bk::moe_sort_scratch((int) P, g.n_expert));
+    eb.bounds = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
+    eb.tok = (int32_t*) a((size_t) P * 4), eb.dst = (int32_t*) a((size_t) P * 4);
+    eb.xq_h = wk.proj;
+    eb.blk = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
+    up = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
+    dn = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
+    bws = a(blas_ws_bytes);
 }
 
 std::vector<PeerPingTarget> peer_ping_targets(const core::ExpertTier& tier, const std::vector<char>& direct,
@@ -238,6 +266,58 @@ void PromptBuffers::open_slab(size_t bytes) {
     }
 }
 
+size_t PromptPath::alloc_spill_bytes(uint64_t loan, int stage_n, int pass_chunks, int tail_rows) const {
+    const Geometry& g = m_.geo();
+    const int64_t R = rows_, P = R * g.n_used;
+    const size_t stg_bytes = stage_n > 0 ? banks_ * (size_t) stage_n * m_.stage_slot() + 4096 : 0;
+    const bool peer_direct = std::any_of(direct_.begin(), direct_.end(), [](char d) { return d != 0; });
+    const bool deep = stage_n > 0 && !peer_direct && loan >= stg_bytes + prompt_work_bytes(g, rows_, m_.context(), true);
+    PromptBuffers dry;
+    dry.left = (size_t) std::min<uint64_t>(loan, std::numeric_limits<size_t>::max());
+    dry.counting = true;
+    bool dok = true;
+    uint64_t ext_spill = 0;
+    if (stage_n > 0 && !deep) {
+        (void) dry.take(stg_bytes, dok);
+        if (dry.dry_bytes > 0) {
+            ext_spill += core::cuda_malloc_bytes(dry.dry_bytes);
+            dry.dry_bytes = 0;
+        }
+    }
+    Work dw;
+    dok = work_layout(dw, g, rows_, m_.context(), dry);
+    if (dok && stage_n > 0 && deep) (void) dry.take(stg_bytes, dok);
+    bool d_alias = false;
+    uint16_t *dr = nullptr, *da = nullptr, *do_a = nullptr;
+    int32_t *db1 = nullptr, *dk1 = nullptr;
+    ExpertBufs deb{};
+    const void **dup = nullptr, **ddn = nullptr;
+    void* dbws = nullptr;
+    lay_prompt_meta(g, R, P, (size_t) kBlasWorkspace, dry, dw, dok, d_alias, dr, da, do_a, db1, dk1, deb, dup, ddn, dbws);
+    if (dry.dry_bytes > 0) {
+        ext_spill += core::cuda_malloc_bytes(dry.dry_bytes);
+        dry.dry_bytes = 0;
+    }
+    const size_t sb_bytes = PromptBuffers::aligned((size_t) R * kStreams * g.n_embd * 4);
+    const size_t io_bytes = PromptBuffers::aligned((size_t) 2 * R * 4);
+    for (int s = 1; s < pass_chunks; ++s) {
+        (void) dry.take(sb_bytes + io_bytes, dok);
+        if (dry.dry_bytes > 0) {
+            ext_spill += core::cuda_malloc_bytes(dry.dry_bytes);
+            dry.dry_bytes = 0;
+        }
+    }
+    if (tail_rows > 0) {
+        const size_t tb_bytes = PromptBuffers::aligned((size_t) tail_rows * kStreams * g.n_embd * 4);
+        (void) dry.take(tb_bytes + io_bytes, dok);
+        if (dry.dry_bytes > 0) {
+            ext_spill += core::cuda_malloc_bytes(dry.dry_bytes);
+            dry.dry_bytes = 0;
+        }
+    }
+    return (size_t) ext_spill;
+}
+
 cudaError_t PromptPath::alloc_all() {
     const Geometry& g = m_.geo();
     const int64_t R = rows_, P = R * g.n_used;
@@ -263,31 +343,6 @@ cudaError_t PromptPath::alloc_all() {
         if (last == cudaErrorMemoryAllocation) (void) cudaGetLastError();
         return (uint8_t*) bufs_.take(bytes, ok);
     };
-    const auto lay_meta = [&](PromptBuffers& b, Work& wk, bool& rok, bool& alias_out, uint16_t*& r_act,
-                              uint16_t*& act, uint16_t*& o_act, int32_t*& b1, int32_t*& k1, ExpertBufs& eb,
-                              const void**& up, const void**& dn, void*& bws) {
-        const auto a = [&](size_t sz) { return b.take(sz, rok); };
-        const int64_t width = std::max<int64_t>(g.n_embd, (int64_t) g.n_head * g.head_dim);
-        const size_t half = (size_t) R * g.n_embd * sizeof(uint16_t);
-        alias_out = rok && wk.latn == wk.xr && 2 * g.gdp.out_cols() <= g.n_embd && mx::act_bytes(R, width) <= half &&
-                    input_bytes(g, R, true) <= 2 * half;
-        if (alias_out) {
-            r_act = reinterpret_cast<uint16_t*>(wk.routed);
-            act = reinterpret_cast<uint16_t*>(wk.upd);
-            o_act = reinterpret_cast<uint16_t*>(wk.xa) + R * g.n_embd;
-        } else {
-            r_act = act = o_act = (uint16_t*) a(input_bytes(g, R, true));
-        }
-        b1 = (int32_t*) a(8), k1 = (int32_t*) a(8);
-        eb.sort_scr = a(bk::moe_sort_scratch((int) P, g.n_expert));
-        eb.bounds = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
-        eb.tok = (int32_t*) a((size_t) P * 4), eb.dst = (int32_t*) a((size_t) P * 4);
-        eb.xq_h = wk.proj;
-        eb.blk = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
-        up = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
-        dn = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
-        bws = a(kBlasWorkspace);
-    };
     const bool deep = stage_n_ > 0 && !peer_direct && bufs_.left >= bytes + prompt_work_bytes(g, rows_, m_.context(), true);
     if (stage_n_ > 0 && !deep) staging_ = take_staging();
     if (ok) {
@@ -303,13 +358,14 @@ cudaError_t PromptPath::alloc_all() {
         ExpertBufs deb{};
         const void **dup = nullptr, **ddn = nullptr;
         void* dbws = nullptr;
-        lay_meta(dry, dw, dok, d_alias, dr, da, do_a, db1, dk1, deb, dup, ddn, dbws);
+        lay_prompt_meta(g, R, P, (size_t) kBlasWorkspace, dry, dw, dok, d_alias, dr, da, do_a, db1, dk1, deb, dup, ddn, dbws);
         if (dok && dry.dry_bytes > 0) bufs_.open_slab(dry.dry_bytes);
     }
     if (ok) ok = work_layout(*w_, g, rows_, m_.context(), bufs_);
     if (ok && deep) staging_ = take_staging();
     own_scan_bufs_ = false;
-    lay_meta(bufs_, *w_, ok, inp_alias_, route_act_, act_, out_act_, bounds1_, blk1_, eb_, up_ptrs_, dn_ptrs_, blas_ws_);
+    lay_prompt_meta(g, R, P, (size_t) kBlasWorkspace, bufs_, *w_, ok, inp_alias_, route_act_, act_, out_act_, bounds1_,
+                    blk1_, eb_, up_ptrs_, dn_ptrs_, blas_ws_);
     if (!ok) {
         const cudaError_t status = cudaGetLastError();
         return status == cudaSuccess ? cudaErrorUnknown : status;
@@ -483,6 +539,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         const uint64_t fork_b = ExpertBufs::hidden_bytes(g, rows_) + (uint64_t) rows_ * g.n_used * g.n_latent * 4;
         bool skip_shrink = false;
         uint64_t full_short_b = 0, loan_extra = extra;
+        int loan_pass = 1;
         const bool can_lend = tier_can_lend_for_prompt(tier->frozen());
         const bool ext_eligible = can_lend && boundary_ < 0 && !ext_lent && !shrunk && !tier->partial_lend() && tier->can_lend_ext();
         if (ext_eligible) {
@@ -499,6 +556,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
                 const uint64_t tc_hold = (tc_b > 0 && full_free >= held_full + tc_b) ? tc_b : 0;
                 const int target_pass = (most_full > 0 && !routed_ && rows > rows_)
                     ? room_chunks_with_optional(full_free, held_full + tc_hold, fork_b, stream_b, whole(), kMaxPass) : 1;
+                loan_pass = target_pass;
                 const uint64_t base_extra = std::max(extra, (uint64_t) (target_pass - 1) * stream_b + tail_b);
                 const uint64_t loan_tc = (tc_b > 0 && avail_full >= own_used + base_extra + tc_b + staging_full) ? tc_b : 0;
                 loan_extra = base_extra + loan_tc;
@@ -513,7 +571,10 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             continue;
         }
         if (ext_eligible && !skip_shrink) {
-            if (tier->lend_ext(own_used + loan_extra, NL, slot, routed_ ? kRoutedStage : 0)) {
+            const auto spill_fn = [&](uint64_t cut_loan, int64_t stage_n) -> uint64_t {
+                return alloc_spill_bytes(cut_loan, (int) stage_n, loan_pass, tail_rows);
+            };
+            if (tier->lend_ext(own_used + loan_extra, NL, slot, routed_ ? kRoutedStage : 0, spill_fn)) {
                 ext_lent = true;
                 ext_guard.active = true;
                 extra = loan_extra;
@@ -599,43 +660,63 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     // The chunks keep the single-chunk row boundaries (each takes the rows one chunk after the other would), so a pass of
     // several reads the same numbers. Their streams were lent room above where the tier could give it; else the room left.
     int pass = 1;
-    asked_ = 1;
-    if (boundary_ < 0 && most > 0 && total_rows > rows_) {
-        asked_ = whole();
-        size_t free_b = 0, total_b = 0;
-        if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
-            err = "cannot query free memory for prompt passes";
-            return false;
+    uint64_t loan = 0;
+    bool protect = false;
+    for (int attempt = 0;; ++attempt) {
+        pass = 1;
+        asked_ = 1;
+        if (boundary_ < 0 && most > 0 && total_rows > rows_) {
+            asked_ = whole();
+            size_t free_b = 0, total_b = 0;
+            if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+                err = "cannot query free memory for prompt passes";
+                return false;
+            }
+            // The buffers take their products' shared layout, savings() less than own (the full budget the start's placement keeps):
+            // the other chunks' streams fit beside what the buffers take.
+            const uint64_t held = tier->free_floor() + ext_loan_own(own, savings()) + banks_ * (uint64_t) most * slot + (uint64_t) tail_rows * pass_row_bytes(g);
+            free_b += tier->lent_bytes();
+            const uint64_t tc_b = gdp_tc_reserve_bytes(rows_), tc_hold = (tc_b > 0 && free_b >= held + tc_b) ? tc_b : 0;
+            const uint64_t fork_b = ExpertBufs::hidden_bytes(g, rows_) + (uint64_t) rows_ * g.n_used * g.n_latent * 4;
+            pass = room_chunks_with_optional(free_b, held + tc_hold, fork_b, (uint64_t) rows_ * pass_row_bytes(g), whole(), kMaxPass);
         }
-        // The buffers take their products' shared layout, savings() less than own (the full budget the start's placement keeps):
-        // the other chunks' streams fit beside what the buffers take.
-        const uint64_t held = tier->free_floor() + ext_loan_own(own, savings()) + banks_ * (uint64_t) most * slot + (uint64_t) tail_rows * pass_row_bytes(g);
-        free_b += tier->lent_bytes();
-        const uint64_t tc_b = gdp_tc_reserve_bytes(rows_), tc_hold = (tc_b > 0 && free_b >= held + tc_b) ? tc_b : 0;
-        const uint64_t fork_b = ExpertBufs::hidden_bytes(g, rows_) + (uint64_t) rows_ * g.n_used * g.n_latent * 4;
-        pass = room_chunks_with_optional(free_b, held + tc_hold, fork_b, (uint64_t) rows_ * pass_row_bytes(g), whole(), kMaxPass);
-    }
-    if (!m_.experts()->prompt_begin(st, err, /*drain_restore=*/false) || cudaStreamSynchronize(st) != cudaSuccess) return false;
-    bufs_.base = tier->lent_data();
-    // If sharing saves the entire loan (and, with direct peer staging, outside VRAM holds staging, work, and pass
-    // streams above the floor), the allocations fit outside it. Protect even its last slot.
-    const uint64_t loan = tier->lent_bytes();
-    const uint64_t sav = savings();
-    stage_n_ = stage_of(most);
-    small_ = routed_;   // neither its staging nor its tables hold what a pass needs
-    uint64_t free_out_b = 0, need_outside = 1;
-    if (direct_staging && loan > 0 && loan <= sav) {
-        size_t free_out = 0, total_out = 0;
-        const uint64_t pass_est = ((uint64_t) (pass - 1) * rows_ + (uint64_t) tail_rows) * pass_row_bytes(g);
-        need_outside = tier->free_floor() + (stage_n_ > 0 ? staging_bytes() : 0) + (own > sav ? own - sav : 0) + pass_est;
-        if (core::gpu_mem_info(&free_out, &total_out) == cudaSuccess) free_out_b = free_out;
-        else (void) cudaGetLastError();
-    }
-    const bool protect = !tier->ext_lent_bytes() && protect_loan(loan, sav, free_out_b, need_outside, direct_staging);
-    bufs_.left = protect ? 0 : loan;
-    const cudaError_t status = alloc_all();
-    if (status != cudaSuccess) {
+        if (!m_.experts()->prompt_begin(st, err, /*drain_restore=*/false) || cudaStreamSynchronize(st) != cudaSuccess) return false;
+        bufs_.base = tier->lent_data();
+        // If sharing saves the entire loan (and, with direct peer staging, outside VRAM holds staging, work, and pass
+        // streams above the floor), the allocations fit outside it. Protect even its last slot.
+        loan = tier->lent_bytes();
+        const uint64_t sav = savings();
+        stage_n_ = stage_of(most);
+        small_ = routed_;   // neither its staging nor its tables hold what a pass needs
+        uint64_t free_out_b = 0, need_outside = 1;
+        if (direct_staging && loan > 0 && loan <= sav) {
+            size_t free_out = 0, total_out = 0;
+            const uint64_t pass_est = ((uint64_t) (pass - 1) * rows_ + (uint64_t) tail_rows) * pass_row_bytes(g);
+            need_outside = tier->free_floor() + (stage_n_ > 0 ? staging_bytes() : 0) + (own > sav ? own - sav : 0) + pass_est;
+            if (core::gpu_mem_info(&free_out, &total_out) == cudaSuccess) free_out_b = free_out;
+            else (void) cudaGetLastError();
+        }
+        protect = !tier->ext_lent_bytes() && protect_loan(loan, sav, free_out_b, need_outside, direct_staging);
+        bufs_.left = protect ? 0 : loan;
+        const cudaError_t status = alloc_all();
+        if (status == cudaSuccess) break;
         cudaGetLastError();
+        if (status == cudaErrorMemoryAllocation && attempt == 0 && ext_lent && !shrunk && !tier->partial_lend()) {
+            free_all();
+            std::string re;
+            if (!tier->reclaim(re, false)) {
+                ext_guard.active = false;
+                err = re;
+                return false;
+            }
+            ext_lent = false;
+            ext_guard.active = false;
+            shrunk = true;
+            tier->shrink();
+            tier->settle(/*drain_restore=*/false);
+            most = most_off();
+            continue;
+        }
         if (status == cudaErrorMemoryAllocation) return fallback();
         free_all();
         err = std::string("cannot prepare the prompt buffers: ") + cudaGetErrorString(status);

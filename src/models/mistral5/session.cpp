@@ -37,7 +37,6 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     const int64_t E = g.n_embd, P = (int64_t) R * g.n_used;
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     w.R = R;
-    w.streams = f((int64_t) R * kStreams * E);
     // Prompt chunks finish the routed branch before the mixer and the shared MLP. Window branches can overlap.
     const bool chunk = R > kRows && !batch;
     w.prompt = chunk;
@@ -64,12 +63,15 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     const WorkSplitPlan wsp =
         plan_work_split(share, hidden, proj, planes, prefix, front, tail, out, offset, history, records);
     const bool split = wsp.split, pack = wsp.pack, overlay = wsp.overlay;
+    // Carve the single largest buffer (w.proj) before w.streams/xa/routed (largest-first packing) so a partial
+    // tier loan does not strand ~2 GiB unused in bufs_.left while spilling w.proj into smaller free VRAM.
+    w.proj = (float*) a(wsp.proj_bytes);
+    w.streams = f((int64_t) R * kStreams * E);
     w.xa = f(hidden), w.xr = pack ? nullptr : f(hidden);
     if (!share) w.xf = f(hidden);
     w.upd = overlay ? nullptr : f(hidden), w.routed = f(hidden);
     auto temp = [&](int64_t n, float* reuse_row) { return share && n <= hidden ? reuse_row : f(n); };
     if (!share) w.hn = f(hidden);
-    w.proj = (float*) a(wsp.proj_bytes);
     if (pack && w.proj) w.xr = w.proj + prefix;
     if (share) w.xf = w.xr;
     // The last read of xa is the decay projection. The convolution history dies before the scan writes go.
