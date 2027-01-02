@@ -31,6 +31,7 @@
 #include "basalt/models/context_room.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/spec/draft_vocab.hpp"
 
@@ -301,10 +302,14 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     cudaGetDevice(&device_);
     kv_ = req.kv == "int8" ? KvFmt::Int8 : KvFmt::Fp8;
     const bool host_vmm_ok = core::vmm::host_granularity() > 0;
+    const bool host_mapped_ok = core::ElasticArray::host_mapped_supported(device_);
     kv_host_use_vmm_ = req.kv_host_vmm && host_vmm_ok;
+    kv_host_elastic_ = req.kv_host_vmm && (host_vmm_ok || host_mapped_ok);
     kv_host_vmm_ = req.kv_host_vmm && (host_vmm_ok || can_map_host_kv(std::max(1, req.sessions)));
     if (kv_host_vmm_ && !kv_host_use_vmm_)
-        basalt::log::info("basalt mistral5", "--kv-resident host: host NUMA VMM unavailable; using mapped pinned host memory with GPU slot cache");
+        basalt::log::info("basalt mistral5",
+                          "--kv-resident host: host NUMA VMM unavailable; using %s pinned host memory with shared GPU slot cache",
+                          kv_host_elastic_ ? "elastic mapped" : "mapped");
     else if (req.kv_host_vmm && !kv_host_vmm_)
         basalt::log::warn("basalt mistral5", "--kv-resident host requested, but host NUMA VMM and mapped pinned host KV are unavailable; using VRAM KV cells");
     const Geometry& g = pack_.geo;
@@ -461,7 +466,8 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     reserve_mib_ = reserve.mib;
     basalt::log::info("basalt mistral5", "%d slot%s: KV pool %.0f MiB (cells %.0f%s, a slot's state %.0f), shared scratch %.0f MiB",
                       slots_, slots_ > 1 ? "s" : "", (double) kv_pool_[0].pool.budget() / 1048576.0, (double) cells / 1048576.0,
-                      kv_host_use_vmm_ ? " host-VMM" : kv_host_vmm_ ? " host-mapped" : "", (double) slot_bytes(g, mtp_, verify_rows_, batch_rows_ > 0) / 1048576.0,
+                      kv_host_use_vmm_ ? " host-VMM" : kv_host_elastic_ ? " host-mapped-elastic" : kv_host_vmm_ ? " host-mapped" : "",
+                      (double) slot_bytes(g, mtp_, verify_rows_, batch_rows_ > 0) / 1048576.0,
                       (double) batch_bytes(g, batch_rows_, verify_rows_, want) / 1048576.0);
     const uint64_t reserved = (uint64_t) reserve.mib * kMiB;
     if (need + reserved > free_b)
@@ -713,6 +719,22 @@ void Mistral5Model::unregister_session(Session* s) {
     const std::lock_guard<std::mutex> lk(sessions_mu_);
     s->clear_idle_kept();
     sessions_.erase(std::remove(sessions_.begin(), sessions_.end(), s), sessions_.end());
+}
+
+int Mistral5Model::acquire_stream_owner() {
+    const std::lock_guard<std::mutex> lk(sessions_mu_);
+    for (size_t i = 0; i < stream_owner_used_.size(); ++i) {
+        if (!stream_owner_used_[i]) {
+            stream_owner_used_[i] = true;
+            return (int) i;
+        }
+    }
+    return -1;
+}
+
+void Mistral5Model::release_stream_owner(int owner) {
+    const std::lock_guard<std::mutex> lk(sessions_mu_);
+    if (owner >= 0 && (size_t) owner < stream_owner_used_.size()) stream_owner_used_[(size_t) owner] = false;
 }
 
 bool Mistral5Model::claim_idle_kv(Session* s) {

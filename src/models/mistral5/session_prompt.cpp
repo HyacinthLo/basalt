@@ -106,7 +106,6 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
                 throw std::runtime_error("cannot enqueue prompt progress");
             drain.queued = true;
         };
-        if (kv_stream_needs_reset_) reset_kv_streams();
         if (!grouped) prompt_->set_kv_pass(pos0 + rows);
         if (S == 1) {
             prompt_->set_kv_chunk(pos0 + rows);
@@ -160,7 +159,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             mtp_next_ = p0 + n - 1;
         }
         prompt_->use(0);
-        if (!kv_streams_.empty()) kv_stream_dirty_ = true;
+        if (m_.has_kv_stream()) kv_stream_dirty_ = true;
     } catch (const std::exception& e) {
         if (join_pending_) {
             cudaStreamSynchronize(side_);
@@ -543,7 +542,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
 }
 
 uint8_t* PromptPath::stage_kv_begin(int layer, const uint8_t* src, int64_t chunk_rows, int64_t pass_rows, size_t row_bytes,
-                                    cudaStream_t st) {
+                                    cudaStream_t st, const core::ElasticArray* kv_arr) {
     kv_copy_pending_ = false;
     if (!src || chunk_rows <= 0 || row_bytes == 0 || !kv_copy_ || !kv_src_ready_ || !kv_copied_) return nullptr;
     const size_t need_bytes = (size_t) std::max(chunk_rows, pass_rows) * row_bytes;
@@ -574,10 +573,12 @@ uint8_t* PromptPath::stage_kv_begin(int layer, const uint8_t* src, int64_t chunk
         const size_t len = (size_t) (chunk_rows - from) * row_bytes;
         // Wait for `st` (previous layer's sdsa_attend_rows and this layer's sdsa_keys) before overwriting kv_stage_,
         // then copy asynchronously on kv_copy_ behind idx_scores/idx_topk on `st`.
-        if (cudaEventRecord(kv_src_ready_, st) != cudaSuccess ||
-            cudaStreamWaitEvent(kv_copy_, kv_src_ready_, 0) != cudaSuccess ||
-            cudaMemcpyAsync(kv_stage_ + off, src + off, len, cudaMemcpyDefault, kv_copy_) != cudaSuccess ||
-            cudaEventRecord(kv_copied_, kv_copy_) != cudaSuccess) {
+        const bool copy_ready = cudaEventRecord(kv_src_ready_, st) == cudaSuccess &&
+                                cudaStreamWaitEvent(kv_copy_, kv_src_ready_, 0) == cudaSuccess;
+        const bool copied = copy_ready &&
+                            (kv_arr ? kv_arr->copy_to_device_async(kv_stage_ + off, (uint64_t) off, (uint64_t) len, kv_copy_)
+                                    : cudaMemcpyAsync(kv_stage_ + off, src + off, len, cudaMemcpyDefault, kv_copy_) == cudaSuccess);
+        if (!copied || cudaEventRecord(kv_copied_, kv_copy_) != cudaSuccess) {
             (void) cudaGetLastError();
             kv_pass_layer_ = -1;
             kv_pass_staged_ = 0;

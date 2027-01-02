@@ -79,8 +79,15 @@ public:
     uint64_t shared_prefix_with(const ElasticArray& other, uint64_t max_bytes) const;
     /// The array is one whole allocation (no virtual memory management): backed and zeroed from open, never trimmed.
     bool plain() const { return plain_; }
-    /// The array is backed by host NUMA VMM rather than device VRAM.
+    /// The array is backed by CPU-accessible pinned host memory (host NUMA VMM or elastic mapped pinned RAM) rather than device VRAM.
     bool host_vmm() const { return host_vmm_; }
+    /// The array is backed by elastic piecewise-registered mapped host RAM (mmap + per-extent cudaHostRegister).
+    bool host_mapped() const { return host_mapped_; }
+    /// Whether `dev` (< 0: current device) and this OS support elastic piecewise-registered mapped host memory.
+    static bool host_mapped_supported(int dev = -1);
+    /// Asynchronously copies `[off, off + len)` to device pointer `dst` on `stream`, splitting at extent boundaries
+    /// when backed by piecewise-registered host memory so no copy spans two `cudaHostRegister` registrations.
+    bool copy_to_device_async(void* dst, uint64_t off, uint64_t len, void* stream) const;
 
 private:
     friend struct ::HostKvCopyTestAccess;
@@ -101,7 +108,8 @@ private:
     bool shareable_ = false;
     bool plain_ = false;   // one cudaMalloc, no virtual memory
     bool borrowed_ = false;   // the range is another array's (open_at): it is not released here
-    bool host_vmm_ = false;   // backed by host NUMA VMM rather than device VRAM
+    bool host_vmm_ = false;   // backed by elastic host memory (host NUMA VMM or mapped pinned) rather than device VRAM
+    bool host_mapped_ = false;   // host_vmm_ backed via reserved host VA + per-extent cudaHostRegister
     std::vector<Extent> extents_;
     KvReservoir* reservoir_ = nullptr;   // the source of extents_' pages (one granule each); null: its own mappings
 };

@@ -675,4 +675,42 @@ void free_reclaimable(void* p, size_t bytes) noexcept {
     ::operator delete(p);
 }
 
+bool elastic_host_va_supported() {
+#if defined(__linux__)
+    return true;
+#else
+    return false;
+#endif
+}
+
+void* reserve_host_va(uint64_t bytes) {
+    if (bytes == 0) return nullptr;
+#if defined(__linux__)
+    void* p = mmap(nullptr, (size_t) bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED) return nullptr;
+#if defined(MADV_NOHUGEPAGE)
+    (void) madvise(p, (size_t) bytes, MADV_NOHUGEPAGE);
+#endif
+    return p;
+#else
+    return nullptr;
+#endif
+}
+
+void free_host_va(void* base, uint64_t bytes) noexcept {
+    if (!base || bytes == 0) return;
+#if defined(__linux__)
+    (void) munmap(base, (size_t) bytes);
+#endif
+}
+
+bool drop_host_va_pages(void* p, uint64_t bytes) {
+    if (!p || bytes == 0) return true;
+#if defined(__linux__)
+    return madvise(p, (size_t) bytes, MADV_DONTNEED) == 0;
+#else
+    return false;
+#endif
+}
+
 }  // namespace basalt::platform

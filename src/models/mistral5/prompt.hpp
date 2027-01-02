@@ -209,11 +209,11 @@ public:
     int64_t kv_pass_end() const { return kv_pass_end_; }
     int64_t kv_chunk_end() const { return kv_chunk_end_; }
 
-    /// Begin staging `[0, chunk_rows)` of a contiguous host-VMM KV layer asynchronously on `kv_copy_` after `st`
+    /// Begin staging `[0, chunk_rows)` of a contiguous host-KV layer asynchronously on `kv_copy_` after `st`
     /// finishes writing new rows; across chunks of one layer's pass, extends `[kv_pass_staged_, chunk_rows)` into a
     /// `pass_rows`-sized buffer. Returns null if VRAM cannot spare `pass_rows` above `free_floor()`.
     uint8_t* stage_kv_begin(int layer, const uint8_t* src, int64_t chunk_rows, int64_t pass_rows, size_t row_bytes,
-                            cudaStream_t st);
+                            cudaStream_t st, const core::ElasticArray* kv_arr = nullptr);
     /// Wait on `st` for any copy launched by the matching `stage_kv_begin()` call before reading staged KV.
     void stage_kv_wait(cudaStream_t st);
     /// Scratch buffer for the chunk-16 tensor-core GDP prompt scan, or null when unavailable.

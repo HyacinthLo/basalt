@@ -146,6 +146,8 @@ struct BatchScratch {
     GdpSeg* gseg_h = nullptr;             // pinned [kStage][kWindowSegsMax]
     uint8_t* seg_of = nullptr;            // device [kBatchCap]: each row's segment index
     uint8_t* seg_of_h = nullptr;          // pinned [kStage][kBatchCap]
+    int32_t* row_owner = nullptr;         // device [kBatchCap]: each row's SdsaKvStream owner index
+    int32_t* row_owner_h = nullptr;       // pinned [kStage][kBatchCap]
     float** tap_row = nullptr;            // device [kBatchCap]: each row's session tap destination
     float** tap_row_h = nullptr;          // pinned [kStage][kBatchCap]
     uint64_t* draw_ids = nullptr;         // device [2][kBatchCap]: each slot's draw seed, then its draw index (batch_draw_all)
@@ -575,14 +577,13 @@ private:
     uint8_t* idx_cells_ = nullptr;            // optional split indexer cells' range in VRAM
     std::vector<uint8_t*> kv_layers_;         // per-layer contiguous KV ranges in host RAM (host VMM or mapped pinned)
     std::vector<int64_t> kv_layer_cs_;        // per-layer KV row stride in bytes
-    std::vector<SdsaKvStreamMap> kv_streams_; // per-layer GPU CLOCK slot cache when host-resident KV is active
-    int32_t* kv_stream_sel_ = nullptr;        // device [kv_stream_sel_rows_ * top_k] remapped slot indices
-    int32_t* kv_stream_slots_ = nullptr;      // device [kBatchCap] allocated slots for kv_store_dual
-    int kv_stream_sel_rows_ = 0;
+    int32_t* pt_cells_ = nullptr;             // elastic 1-based page_table [context][n_kv] in VRAM (0 = uncached)
+    int stream_owner_ = -1;                   // this session's owner index in Mistral5Model's shared SdsaKvStream pool
     bool kv_stream_dirty_ = false;            // warm-seed recent tail before first decode after prefill/restore
-    bool kv_stream_needs_reset_ = false;      // deferred reset requested from lock-held idle reclaim
+    int stream_owner() const { return stream_owner_; }
+    const core::ElasticArray* kv_array_of(int state) const;
     SdsaKvStreamMap* kv_stream_of(int state);
-    void reset_kv_streams();
+    void evict_kv_streams();
     void invalidate_kv_streams_from(int64_t pos);
     void prepare_kv_streams(int64_t pos);
     std::vector<SdsaCache> caches_;           // [sparse attention layer]

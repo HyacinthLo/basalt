@@ -90,35 +90,34 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
 }
 
 // The row tables of the segments (staging `slot`): every sparse attention layer's cache of each row, and with `mtp` the
-// MTP block's.
+// MTP block's. When the shared SdsaKvStream pool is active, also stages each row's owner id for graph-safe batch resolve.
 void Session::stage_row_kv(int slot, bool mtp) {
     BatchScratch& b = m_.batch();
     const int layers = g_.sdsa_layers(), L = 2 * layers + 1;
     uint8_t** h = b.row_kv_h + (size_t) slot * L * kBatchCap;
-    bool all_stream = !segs_.empty();
-    const int probe_state = mtp ? kMtpState : 0;
+    int32_t* ro = b.row_owner_h + (size_t) slot * kBatchCap;
+    int end_owner = 0;
     for (const Seg& sg : segs_) {
-        const SdsaKvStreamMap* sm = sg.s->kv_stream_of(probe_state);
-        if (!sm || sg.rows > std::max(1, sm->n_slots / std::max(1, g_.top_k))) {
-            all_stream = false;
-            break;
+        if (m_.has_kv_stream()) {
+            std::fill_n(ro + sg.row0, sg.rows, sg.s->stream_owner());
+            end_owner = std::max(end_owner, sg.row0 + sg.rows);
         }
-    }
-    for (const Seg& sg : segs_)
         for (int r = sg.row0; r < sg.row0 + sg.rows; ++r) {
-            if (mtp)
-                h[(size_t) (L - 1) * kBatchCap + r] =
-                    all_stream ? sg.s->kv_stream_of(kMtpState)->slots : sg.s->mtp_cache_.kv;
-            else
+            if (mtp) {
+                h[(size_t) (L - 1) * kBatchCap + r] = sg.s->mtp_cache_.kv;
+            } else {
                 for (int l = 0; l < layers; ++l) {
                     const SdsaCache& c = sg.s->caches_[(size_t) l];
-                    h[(size_t) (2 * l) * kBatchCap + r] =
-                        all_stream ? sg.s->kv_stream_of(l)->slots : c.kv;
+                    h[(size_t) (2 * l) * kBatchCap + r] = c.kv;
                     h[(size_t) (2 * l + 1) * kBatchCap + r] = c.idx;
                 }
+            }
         }
+    }
     const size_t first = mtp ? (size_t) (L - 1) * kBatchCap : 0, n = mtp ? kBatchCap : (size_t) (L - 1) * kBatchCap;
     cudaMemcpyAsync(b.row_kv + first, h + first, n * sizeof(void*), cudaMemcpyHostToDevice, stream_);
+    if (end_owner > 0)
+        cudaMemcpyAsync(b.row_owner, ro, (size_t) end_owner * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
     if (mtp) return;
     GdpSeg* gs = b.gseg_h + (size_t) slot * basalt::kernels::kWindowSegsMax;
     uint8_t* seg_of = b.seg_of_h + (size_t) slot * kBatchCap;

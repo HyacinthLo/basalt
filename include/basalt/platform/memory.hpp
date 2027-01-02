@@ -624,6 +624,19 @@ constexpr size_t kReclaimableAllocThreshold = 256 * 1024;
 void* alloc_reclaimable(size_t bytes);
 void free_reclaimable(void* p, size_t bytes) noexcept;
 
+/// Whether this OS supports reserving a contiguous private anonymous host virtual range without committing RAM and
+/// returning individual page-aligned subranges back to the OS in place (Linux mmap(MAP_NORESERVE) + MADV_DONTNEED).
+bool elastic_host_va_supported();
+/// Reserves `bytes` of zero-backed private anonymous host virtual address space without committing physical RAM,
+/// marked MADV_NOHUGEPAGE so independent page-aligned subranges can be pinned and dropped without THP boundary
+/// straddling. Returns nullptr on failure or unsupported platforms.
+void* reserve_host_va(uint64_t bytes);
+/// Releases a virtual range previously returned by `reserve_host_va`. A null is fine.
+void free_host_va(void* base, uint64_t bytes) noexcept;
+/// Immediately returns the physical RAM backing page-aligned `[p, p + bytes)` to the OS while keeping the virtual
+/// address range reserved (subsequent faults return zero-filled pages). Call only after GPU unregistration.
+bool drop_host_va_pages(void* p, uint64_t bytes);
+
 /// Hands the heap's free pages back to the OS (best effort).
 void release_free_heap();
 /// A mapped file view the guard gives back (drop_mapped_view) when a reading comes within 1 GiB of its floor, then

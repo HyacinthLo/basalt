@@ -50,13 +50,16 @@ std::string tensor_unsupported(const Pack& p) {
 }
 
 bool can_map_host_kv(int slots) {
-    if (slots > 1) return false;
-    int dev = 0, can = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&can, cudaDevAttrCanMapHostMemory, dev) != cudaSuccess) {
+    int dev = 0, can = 0, uva = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&can, cudaDevAttrCanMapHostMemory, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&uva, cudaDevAttrUnifiedAddressing, dev) != cudaSuccess) {
         (void) cudaGetLastError();
         return false;
     }
-    return can != 0;
+    if (!can) return false;
+    if (uva && platform::elastic_host_va_supported()) return true;
+    return slots <= 1;
 }
 
 Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t context, const model::LoadRequest& req,
@@ -66,9 +69,11 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
     z.batch_rows = z.slots > 1 ? std::max(kRows, model::batch_window_rows(z.slots, drafts + 1, kBatchCap)) : 0;
     z.verify_rows = verify_window_rows(req, drafts);
     const bool kv_host_vmm = req.kv_host_vmm && (core::vmm::host_granularity() > 0 || can_map_host_kv(z.slots));
+    const int n_kv = g.sdsa_layers() + (mtp ? 1 : 0);
     const uint64_t full_row = cell_bytes(g, kv, mtp);
-    const uint64_t idx_row = (uint64_t) (g.sdsa_layers() + (mtp ? 1 : 0)) * ((kIdxRowBytes + 15ull) & ~15ull);
-    const uint64_t vram_row = kv_host_vmm ? idx_row : full_row;
+    const uint64_t idx_row = (uint64_t) n_kv * ((kIdxRowBytes + 15ull) & ~15ull);
+    const uint64_t pt_row = (uint64_t) n_kv * sizeof(int32_t);
+    const uint64_t vram_row = kv_host_vmm ? (idx_row + pt_row) : full_row;
     z.kv_per_token = vram_row;
     z.kv_host_bytes = kv_host_vmm && full_row > idx_row ? (full_row - idx_row) * (uint64_t) context : 0;
     z.cells = vram_row * (uint64_t) context + (uint64_t) z.slots * (4ull << 20);
@@ -82,7 +87,7 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
     // Each slot keeps its own default context.
     const bool peer_auto = req.gpus.mode == program::GpuMode::Peer && automatic_placement(req);
     const int64_t kept = kDefaultContext * z.slots;
-    if (context > kept && ((z.slots == 1 && automatic_copies(req)) || (peer_auto && vmm_lazy_ok(req))))
+    if (context > kept && (automatic_copies(req) || peer_auto) && vmm_lazy_ok(req))
         z.lendable = vram_row * (uint64_t) (context - kept);
     const uint64_t state = slot_bytes(g, mtp, z.verify_rows, z.batch_rows > 0);
     const uint64_t state_slack = kv_host_vmm ? (uint64_t) z.slots * (4ull << 20) : 0;
@@ -90,8 +95,8 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
     z.pool = z.cells + all_states;
     const uint64_t need_states = kv_host_vmm ? all_states : core::policy::slot_state_room(state, z.slots, req.diag_tier_frozen);
     const uint64_t stream_vram =
-        kv_host_vmm ? (uint64_t) z.slots * sdsa_kv_stream_vram_bytes(g.sdsa_layers(), mtp, kv, context, g.top_k,
-                                                                     std::max(z.verify_rows, 64))
+        kv_host_vmm ? sdsa_kv_stream_vram_bytes(g.sdsa_layers(), mtp, kv, context, g.top_k,
+                                                std::max({z.verify_rows, z.batch_rows, 64}), z.slots)
                     : 0;
     z.need = z.cells + need_states + stream_vram + batch_bytes(g, z.batch_rows, z.verify_rows, context) + kModuleRoom;
     uint64_t one_each = 0;
@@ -176,6 +181,11 @@ Mistral5Model::~Mistral5Model() {
         return;
     }
     if (stream_[0]) cudaStreamSynchronize(stream_[0]);
+    if (kv_stream_arena_) {
+        cudaFree(kv_stream_arena_);
+        kv_stream_arena_ = nullptr;
+    }
+    kv_streams_.clear();
     batch_[0].reset();
     prompt_.reset();
     for (cudaEvent_t e : {fork_ev_[0], join_ev_[0]})

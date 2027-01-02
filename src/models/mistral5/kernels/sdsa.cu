@@ -88,7 +88,8 @@ __device__ float int8_group(const float (&x)[4], uint8_t* codes, int lane, uint8
 // mirrors the identical quantized bytes + scales into slot_kv + slots[r] * slot_cs (zero PCIe readback).
 __device__ void kv_store_stage(const float* __restrict__ k, const float* __restrict__ v, int64_t ld,
                                const int32_t* __restrict__ pos, uint8_t* __restrict__ cache, int64_t cs, int fmt,
-                               uint8_t* __restrict__ slot_kv, const int32_t* __restrict__ slots, int64_t slot_cs) {
+                               uint8_t* __restrict__ slot_kv = nullptr, const int32_t* __restrict__ slots = nullptr,
+                               int64_t slot_cs = 0) {
     const int r = blockIdx.x, g = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const float* src = (g < 2 ? k : v) + (size_t) r * ld + (g & 1) * 128;
     float x[4];
@@ -180,12 +181,13 @@ __global__ void idx_prepare_kernel(const float* __restrict__ q, const float* __r
 __global__ void store_batch_kernel(const float* kv, int64_t ld, const float* q, const float* kw, int64_t ld_kw,
                                    const float* kn, const float* kb, float eps, const int32_t* pos, int heads,
                                    float scale, int64_t cs, int64_t is, int fmt, uint8_t* const* row_kv,
-                                   uint8_t* const* row_idx, float* qf, float* qw) {
+                                   uint8_t* const* row_idx, float* qf, float* qw, uint8_t* slot_kv,
+                                   const int32_t* slots, int64_t slot_cs) {
     bk::pdl_wait();
     if (blockIdx.y) {
         idx_prepare_stage(q, kw, ld_kw, kn, kb, eps, pos, heads, scale, row_idx[blockIdx.x], is, qf, qw);
     } else if (threadIdx.x < 128) {
-        kv_store_stage(kv, kv + kSdsaHeadDim, ld, pos, row_kv[blockIdx.x], cs, fmt);
+        kv_store_stage(kv, kv + kSdsaHeadDim, ld, pos, row_kv[blockIdx.x], cs, fmt, slot_kv, slots, slot_cs);
     }
 }
 
@@ -570,13 +572,13 @@ void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_
 void sdsa_store_batch(const float* kv, int64_t ld, const float* q, const float* kw, int64_t ld_kw,
                       const float* k_norm, const float* k_bias, float eps, const int32_t* pos, int rows, int heads,
                       float head_scale, const SdsaCache& layout, uint8_t* const* row_kv, uint8_t* const* row_idx,
-                      float* qf, float* qw, void* stream) {
+                      float* qf, float* qw, void* stream, uint8_t* slot_kv, const int32_t* slots, int64_t slot_cs) {
     if (rows <= 0) return;
     if (heads > kIdxMaxHeads) basalt::throw_runtime("mistral5 sdsa_store_batch: too many indexer heads");
     const int threads = std::max(128, 32 * (heads + 1));
     bk::launch_pdl(store_batch_kernel, dim3(rows, 2), dim3(threads), 0, (cudaStream_t) stream, kv, ld, q, kw, ld_kw,
                    k_norm, k_bias, eps, pos, heads, head_scale, kv_stride(layout), idx_stride(layout), (int) layout.fmt,
-                   row_kv, row_idx, qf, qw);
+                   row_kv, row_idx, qf, qw, slot_kv, slots, slot_cs);
     check("sdsa_store_batch");
 }
 

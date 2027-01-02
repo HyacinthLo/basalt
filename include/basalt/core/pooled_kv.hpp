@@ -122,8 +122,10 @@ public:
     bool out_of_memory() const;
     /// The last back() failed because a host-VMM cache ran out of host memory.
     bool host_out_of_memory() const;
-    /// Whether the first `n` caches (`n > 0`) are all usable and backed by CPU-accessible host NUMA virtual memory.
+    /// Whether the first `n` caches (`n > 0`) are all usable and backed by CPU-accessible host memory.
     bool host_vmm(size_t n) const;
+    /// Read-only access to registered array `i` (nullptr if out of range).
+    const ElasticArray* array(size_t i) const { return i < arrays_.size() ? arrays_[i].get() : nullptr; }
 
 private:
     friend struct ::HostKvCopyTestAccess;

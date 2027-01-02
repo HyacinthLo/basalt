@@ -4,6 +4,7 @@
 #include "basalt/core/device.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <cuda_runtime.h>
 
@@ -53,11 +54,39 @@ bool check_keep_free(uint64_t fresh_bytes, uint64_t keep_free, std::string& err)
 }
 }  // namespace
 
+bool ElasticArray::host_mapped_supported(int dev) {
+    if (!platform::elastic_host_va_supported()) return false;
+    if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    int can = 0, uva = 0;
+    if (cudaDeviceGetAttribute(&can, cudaDevAttrCanMapHostMemory, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&uva, cudaDevAttrUnifiedAddressing, dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return can != 0 && uva != 0;
+}
+
 ElasticArray::~ElasticArray() {
     if (!base_) return;
     const OnDevice on_device(device_);
     if (plain_) {
         cudaFree(base_);
+        return;
+    }
+    if (host_mapped_) {
+        const bool idle = cudaDeviceSynchronize() == cudaSuccess;
+        if (!idle) (void) cudaGetLastError();
+        bool unmapped = idle;
+        for (Extent& e : extents_) {
+            if (!idle || cudaHostUnregister(base_ + e.off) != cudaSuccess) {
+                (void) cudaGetLastError();
+                unmapped = false;
+            }
+        }
+        if (unmapped) platform::free_host_va(base_, reserved_);
         return;
     }
     const bool idle = cudaDeviceSynchronize() == cudaSuccess;
@@ -95,10 +124,35 @@ bool ElasticArray::open(uint64_t bytes, std::string& err, uint32_t step_granules
         (void) cudaGetLastError();
         dev = -1;
     }
-    const bool use_host = host_vmm && vmm::host_granularity() > 0;
-    if (use_host || vmm::supported()) {
+    const bool use_host_vmm = host_vmm && vmm::host_granularity() > 0;
+    if (host_vmm && !use_host_vmm && host_mapped_supported(dev)) {
         constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
-        const uint64_t g = use_host ? vmm::host_granularity() : vmm::granularity();
+        const uint64_t ps = std::max<uint64_t>(platform::system_page_size(), 4096ull);
+        const uint64_t g = ((2ull << 20) + ps - 1) / ps * ps;
+        if (bytes > kMax - (g - 1)) {
+            err = "mapped host array size overflows";
+            return false;
+        }
+        const uint64_t mult = step_granules > 0 ? (uint64_t) step_granules : 1;
+        const uint64_t step = g <= kMax / mult ? g * mult : g;
+        const uint64_t res = (bytes + g - 1) / g * g;
+        void* va = platform::reserve_host_va(res);
+        if (!va) {
+            err = "cannot reserve host virtual address range for mapped KV";
+            return false;
+        }
+        device_ = dev;
+        gran_ = g;
+        step_ = step;
+        reserved_ = res;
+        base_ = static_cast<uint8_t*>(va);
+        host_vmm_ = true;
+        host_mapped_ = true;
+        return true;
+    }
+    if (use_host_vmm || vmm::supported()) {
+        constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+        const uint64_t g = use_host_vmm ? vmm::host_granularity() : vmm::granularity();
         if (g > 0 && bytes <= kMax - (g - 1)) {
             const uint64_t mult = step_granules > 0 ? (uint64_t) step_granules : 1;
             const uint64_t step = g <= kMax / mult ? g * mult : g;
@@ -109,7 +163,7 @@ bool ElasticArray::open(uint64_t bytes, std::string& err, uint32_t step_granules
                 step_ = step;
                 reserved_ = res;
                 base_ = va;
-                host_vmm_ = use_host;
+                host_vmm_ = use_host_vmm;
                 return true;
             }
         }
@@ -204,6 +258,15 @@ bool ElasticArray::ensure_extents(uint64_t n, uint64_t keep_free, std::string& e
     const auto undo = [&] {
         while (extents_.size() > first) {
             Extent& e = extents_.back();
+            if (host_mapped_) {
+                if (cudaHostUnregister(base_ + e.off) != cudaSuccess || !platform::drop_host_va_pages(base_ + e.off, e.bytes)) {
+                    (void) cudaGetLastError();
+                    unusable_ = true;
+                    return;
+                }
+                extents_.pop_back();
+                continue;
+            }
             if (!vmm::unmap_only(base_ + e.off, e.bytes)) {   // still mapped: its record stays and its page is not given back
                 unusable_ = true;
                 return;
@@ -217,7 +280,32 @@ bool ElasticArray::ensure_extents(uint64_t n, uint64_t keep_free, std::string& e
     while (done < n) {
         const uint64_t chunk = std::min(n - done, chunk_cap);
         std::shared_ptr<Page> p;
-        if (host_vmm_) {
+        if (host_mapped_) {
+            uint8_t* ptr = base_ + start + done;
+            const cudaError_t re = cudaHostRegister(ptr, (size_t) chunk, cudaHostRegisterMapped | cudaHostRegisterPortable);
+            if (re != cudaSuccess) {
+                (void) cudaGetLastError();
+                out_of_memory_ = re == cudaErrorMemoryAllocation || re == cudaErrorOperatingSystem;
+                (void) platform::drop_host_va_pages(ptr, chunk);
+                undo();
+                if (!unusable_) unusable_ = !out_of_memory_;
+                if (unusable_) release_mappings();
+                err = out_of_memory_ ? "out of pinned host memory for the array"
+                                     : std::string("mapped host KV registration failed: ") + cudaGetErrorString(re);
+                return false;
+            }
+            void* dp = nullptr;
+            if (cudaHostGetDevicePointer(&dp, ptr, 0) != cudaSuccess || dp != ptr) {
+                (void) cudaGetLastError();
+                (void) cudaHostUnregister(ptr);
+                (void) platform::drop_host_va_pages(ptr, chunk);
+                undo();
+                unusable_ = true;
+                release_mappings();
+                err = "mapped host KV requires unified virtual addressing";
+                return false;
+            }
+        } else if (host_vmm_) {
             const unsigned long long h = vmm::map_host(base_ + start + done, chunk, &out_of_memory_);
             if (!h) {
                 undo();
@@ -255,12 +343,14 @@ bool ElasticArray::ensure_extents(uint64_t n, uint64_t keep_free, std::string& e
         err = out_of_memory_ ? "out of device memory for the array" : "the array's new backing access could not be set";
         return false;
     }
-    bool idle = false;
-    if (!clear_extent(base_ + start, n, idle, (cudaStream_t) stream)) {
-        if (!idle) unusable_ = true;   // work may still touch the pages: they stay mapped and recorded
-        else undo();
-        err = "cannot initialize the array's new backing";
-        return false;
+    if (!host_mapped_) {
+        bool idle = false;
+        if (!clear_extent(base_ + start, n, idle, (cudaStream_t) stream)) {
+            if (!idle) unusable_ = true;   // work may still touch the pages: they stay mapped and recorded
+            else undo();
+            err = "cannot initialize the array's new backing";
+            return false;
+        }
     }
     backed_ = start + n;
     return true;
@@ -283,6 +373,20 @@ void ElasticArray::trim(uint64_t bytes, KvReservoir*) {
     }
     while (!extents_.empty() && extents_.back().off >= bytes) {
         Extent& e = extents_.back();
+        if (host_mapped_) {
+            if (cudaHostUnregister(base_ + e.off) != cudaSuccess) {
+                (void) cudaGetLastError();
+                unusable_ = true;
+                break;
+            }
+            if (!platform::drop_host_va_pages(base_ + e.off, e.bytes)) {
+                unusable_ = true;
+                extents_.pop_back();
+                break;
+            }
+            extents_.pop_back();
+            continue;
+        }
         if (!vmm::unmap_only(base_ + e.off, e.bytes)) {   // its record stays: the range is not reused
             unusable_ = true;
             break;
@@ -306,6 +410,16 @@ void ElasticArray::release_mappings() {
         }
         std::vector<Extent> kept;
         for (Extent& e : extents_) {
+            if (host_mapped_) {
+                if (cudaHostUnregister(base_ + e.off) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    unusable_ = true;
+                    kept.push_back(std::move(e));
+                    continue;
+                }
+                if (!platform::drop_host_va_pages(base_ + e.off, e.bytes)) unusable_ = true;
+                continue;
+            }
             if (!e.page) continue;
             if (!vmm::unmap_only(base_ + e.off, e.bytes)) {
                 unusable_ = true;
@@ -319,6 +433,26 @@ void ElasticArray::release_mappings() {
     backed_ = 0;
     read_only_end_ = 0;
     if (extents_.empty()) reservoir_ = nullptr;
+}
+
+bool ElasticArray::copy_to_device_async(void* dst, uint64_t off, uint64_t len, void* stream) const {
+    if (len == 0) return true;
+    if (!base_ || unusable_ || off > backed_ || len > backed_ - off) return false;
+    auto st = static_cast<cudaStream_t>(stream);
+    if (!host_mapped_) return cudaMemcpyAsync(dst, base_ + off, (size_t) len, cudaMemcpyDefault, st) == cudaSuccess;
+    uint8_t* out = static_cast<uint8_t*>(dst);
+    uint64_t cur = off;
+    const uint64_t end = off + len;
+    auto it = std::upper_bound(extents_.begin(), extents_.end(), cur,
+                               [](uint64_t pos, const Extent& e) { return pos < e.off + e.bytes; });
+    for (; it != extents_.end() && cur < end; ++it) {
+        if (it->off > cur) return false;
+        const uint64_t take = std::min(end, it->off + it->bytes) - cur;
+        if (cudaMemcpyAsync(out, base_ + cur, (size_t) take, cudaMemcpyHostToDevice, st) != cudaSuccess) return false;
+        out += take;
+        cur += take;
+    }
+    return cur == end;
 }
 
 uint64_t ElasticArray::share_prefix_from(ElasticArray& src, uint64_t prefix_bytes, std::string& err) {

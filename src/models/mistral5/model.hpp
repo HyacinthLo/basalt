@@ -13,6 +13,7 @@
 #include "basalt/model/memory_plan.hpp"
 #include "basalt/spec/draft_ctx.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
+#include "basalt/models/mistral5/kv_stream.hpp"
 #include "models/mistral5/pack.hpp"
 #include "models/mistral5/tp_experts.hpp"
 #include "models/mistral5/tp_worker.hpp"
@@ -152,7 +153,17 @@ public:
     KvFmt kv_fmt() const { return kv_; }
     bool kv_host_vmm() const { return kv_host_vmm_; }
     bool kv_host_use_vmm() const { return kv_host_use_vmm_; }
+    bool kv_host_elastic() const { return kv_host_elastic_; }
     uint64_t kv_host_bytes() const { return kv_host_bytes_; }   ///< every slot's cells in host memory at the full context
+    bool has_kv_stream() const { return !kv_streams_.empty(); }
+    SdsaKvStreamMap* kv_stream(int layer) {
+        return layer >= 0 && layer < (int) kv_streams_.size() ? &kv_streams_[(size_t) layer] : nullptr;
+    }
+    int32_t* kv_stream_sel() const { return kv_stream_sel_; }
+    int32_t* kv_stream_slots() const { return kv_stream_slots_; }
+    int kv_stream_sel_rows() const { return kv_stream_sel_rows_; }
+    int acquire_stream_owner();
+    void release_stream_owner(int owner);
     int device(int rank = 0) const { return rank == 0 ? device_ : dev1_; }
     const model::LoadRequest& flags() const { return flags_; }
     int drafts() const { return drafts_; }   ///< the MTP's drafts after an anchor (0: no drafting)
@@ -304,6 +315,13 @@ private:
     bool mtp_ = false;
     bool kv_host_vmm_ = false;
     bool kv_host_use_vmm_ = false;
+    bool kv_host_elastic_ = false;
+    void* kv_stream_arena_ = nullptr;
+    std::vector<SdsaKvStreamMap> kv_streams_;
+    int32_t* kv_stream_sel_ = nullptr;
+    int32_t* kv_stream_slots_ = nullptr;
+    int kv_stream_sel_rows_ = 0;
+    std::vector<bool> stream_owner_used_;
     int drafts_ = 0;
     std::vector<void*> dev_[2];
     uint8_t* dense_arena_ = nullptr;

@@ -344,10 +344,12 @@ void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_
                  void* stream);
 /// Store contiguous K/V pairs and prepare the indexer in a batch. Each row has its own cache bases and
 /// uses the model's common format and strides. The tables are device inputs refreshed before each window.
+/// When `slot_kv` and `slots` are non-null, mirrors each quantized K/V row into GPU slot `slots[r]` (stride `slot_cs`).
 void sdsa_store_batch(const float* kv, int64_t ld, const float* q, const float* kw, int64_t ld_kw,
                       const float* k_norm, const float* k_bias, float eps, const int32_t* pos, int rows, int heads,
                       float head_scale, const SdsaCache& layout, uint8_t* const* row_kv, uint8_t* const* row_idx,
-                      float* qf, float* qw, void* stream);
+                      float* qf, float* qw, void* stream, uint8_t* slot_kv = nullptr, const int32_t* slots = nullptr,
+                      int64_t slot_cs = 0);
 /// Bytes of key panels for `count` cached indexer rows (128-key tiles, 4224 uint32_t words per tile).
 constexpr size_t idx_panel_key_bytes(int count) {
     return count > 0 ? (size_t) ((count + 127) / 128) * 4224u * sizeof(uint32_t) : 0u;

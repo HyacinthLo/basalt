@@ -163,7 +163,6 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err, bool* h
         if (!m_.experts()->prompt_begin(stream_, err) || cudaStreamSynchronize(stream_) != cudaSuccess) return false;
     }
     backed_ = positions;
-    if (kv_stream_needs_reset_) reset_kv_streams();
     idle_guard.armed = false;
     return !st.needs_restore() || prompt_->restore_tier(stream_, err);
 }
@@ -282,7 +281,6 @@ uint64_t Session::release_idle_kv_locked() {
     pk_.trim(0, m_.kv_pool());
     idle_kept_ = false;
     backed_ = 0;
-    kv_stream_needs_reset_ = !kv_streams_.empty();
     kv_stream_dirty_ = false;
     const uint64_t freed = had > pk_.backing() ? had - pk_.backing() : 0;
     if (freed > 0 && m_.experts()) m_.experts()->rearm_copies();
@@ -305,14 +303,19 @@ void Session::kv_trim(int64_t positions) {
     if (m_.vram_loan()) {
         if (positions == 0) {
             stale_ = false;
-            kv_stream_needs_reset_ = !kv_streams_.empty();
-            kv_stream_dirty_ = false;
-        } else if (!kv_streams_.empty() && positions < backed_) {
+            evict_kv_streams();
+        } else if (m_.has_kv_stream() && positions < backed_) {
             invalidate_kv_streams_from(positions);
         }
         return;   // keep the backing promised to this slot for the duration of the loan
     }
     if (positions >= backed_) return;
+    // Evict/invalidate shared pool slots while this owner's elastic page_table pages are still mapped, then sync
+    // before pk_.trim() unmaps them (also ensures release_idle_kv_locked() sees zero live slots for this owner).
+    if (m_.has_kv_stream()) {
+        if (positions == 0) evict_kv_streams();
+        else invalidate_kv_streams_from(positions);
+    }
     cudaStreamSynchronize(stream_);
     const uint64_t had = pk_.backing();
     if (idle_kv_keep_on_trim(positions, m_.slots(), pk_.usable(), m_.vram_loan())) {
@@ -324,7 +327,6 @@ void Session::kv_trim(int64_t positions) {
             backed_ = 0;
             idle_kept_ = pk_.backed() > 0;
             stale_ = false;
-            kv_stream_needs_reset_ = !kv_streams_.empty();
             kv_stream_dirty_ = false;
         }
         if (pk_.backing() < had && m_.experts()) m_.experts()->rearm_copies();
@@ -333,16 +335,11 @@ void Session::kv_trim(int64_t positions) {
     if (positions == 0) {
         const std::lock_guard<std::mutex> lk(m_.sessions_mu());
         idle_kept_ = false;
-        kv_stream_needs_reset_ = !kv_streams_.empty();
         kv_stream_dirty_ = false;
     }
     pk_.trim(positions, m_.kv_pool());
     backed_ = positions;
-    if (positions == 0) {
-        stale_ = false;   // the conversation left the card: the next starts at 0 or is restored
-    } else if (!kv_streams_.empty()) {
-        invalidate_kv_streams_from(positions);
-    }
+    if (positions == 0) stale_ = false;   // the conversation left the card: the next starts at 0 or is restored
     if (pk_.backing() < had && m_.experts()) m_.experts()->rearm_copies();
 }
 
@@ -687,9 +684,10 @@ model::Result Session::save_cells_from(std::vector<core::ConversationKv>& kv, in
     };
     for (size_t i = 0; i < n_kv; ++i) prepare(i, kv_layer_cs_[i]);
     // KV layers are registered in pk_ first, in order (see session.cpp).
-    const size_t workers = copy_workers(pk_.host_vmm(n_kv), positions - copy_from);
+    const bool host_rows = pk_.host_vmm(n_kv);
+    const size_t workers = copy_workers(host_rows, positions - copy_from);
     if (!each_layer(n_kv, workers,
-                    [&](size_t i) { return copy_layer(i, kv_layers_[i], kv_layer_cs_[i], workers > 1, cudaMemcpyDefault); }))
+                    [&](size_t i) { return copy_layer(i, kv_layers_[i], kv_layer_cs_[i], host_rows, cudaMemcpyDefault); }))
         return {model::Status::Error, reusing ? "mistral5: reading the cells delta failed" : "mistral5: reading the cells failed"};
     if (n_kv > 0 && !idx_cells_) {
         if (reused_bytes) *reused_bytes = kept_total;
@@ -756,10 +754,11 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     }
     cells_valid_ = 0;
     keep_restored(0);
-    const size_t workers = copy_workers(pk_.host_vmm(kv_layers_.size()), positions);
-    auto load = [&](size_t idx, uint8_t* ptr, int64_t stride, bool host_rows, cudaMemcpyKind kind) {
+    const bool host_rows = pk_.host_vmm(kv_layers_.size());
+    const size_t workers = copy_workers(host_rows, positions);
+    auto load = [&](size_t idx, uint8_t* ptr, int64_t stride, bool is_host_rows, cudaMemcpyKind kind) {
         return kv[idx].k.visit(0, (size_t) positions * (size_t) stride, [&](const uint8_t* p, size_t n, size_t at) {
-            if (host_rows) return std::memcpy(ptr + at, p, n) != nullptr;
+            if (is_host_rows) return std::memcpy(ptr + at, p, n) != nullptr;
             if (core::device_copy(ptr + at, p, n, kind) != cudaSuccess) return false;
             if (!m_.tp2() || ptr != cells_) return true;
             bool ok1 = false;
@@ -768,13 +767,13 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
         });
     };
     if (!kv_layers_.empty()) {
+        evict_kv_streams();
         if (!each_layer(kv_layers_.size(), workers,
-                        [&](size_t i) { return load(i, kv_layers_[i], kv_layer_cs_[i], workers > 1, cudaMemcpyDefault); }))
+                        [&](size_t i) { return load(i, kv_layers_[i], kv_layer_cs_[i], host_rows, cudaMemcpyDefault); }))
             return {model::Status::Error, "mistral5: writing the cells back failed"};
         if (idx_cells_ && !load(kv_layers_.size(), idx_cells_, idx_cs_, false, cudaMemcpyHostToDevice))
             return {model::Status::Error, "mistral5: writing the indexer cells back failed"};
-        reset_kv_streams();
-        if (!kv_streams_.empty() && positions > 0) kv_stream_dirty_ = true;
+        if (m_.has_kv_stream() && positions > 0) kv_stream_dirty_ = true;
         cells_valid_ = positions;
         restored_image_ = reinterpret_cast<uintptr_t>(kv.data());
         restored_tokens_ = positions;
