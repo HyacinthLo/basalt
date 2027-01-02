@@ -394,8 +394,6 @@ private:
     };
     GroupHead ghead_[kMaxGroups];
     int group_gu_parts_ = 1, group_d_parts_ = 1, group_tail_ = 1, group_d_tail_ = 1;
-    /// part_row over `rows` rows with `tail` quarter-size parts at the end.
-    static int part_row_tail(int part, int parts, int rows, int tail);
     // warming: per group its byte spans in the order they are read and the next one to claim
     struct WarmSpan {
         const uint8_t* p;

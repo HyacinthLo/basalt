@@ -627,7 +627,7 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
             for (int mt = 0; mt < MT; ++mt) {
 #pragma unroll
                 for (int h = 0; h < 2; ++h) {
-                    const int lr = base_m + mt * 16 + h * 8;
+                    const int lr = tile_m0<W4, Tile>(warp_m, mt) + group + h * 8;
                     const bool row_live = first + lr < cnt;
                     float v[4], amax = 0.0f;
 #pragma unroll
