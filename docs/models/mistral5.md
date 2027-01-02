@@ -75,24 +75,29 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 ## Prompt and decode
 
 - **Prompt:** a read longer than 320 rows on one card or with off-card experts, 1,024 rows beside a peer when the cards start
-  with most of the experts (at least 75% of all, and at least 25% of a layer's on the peers), or 32 rows on fully resident TP2
+  with most of the experts (at least 75% of all, and at least 25% of a layer's on the peers), or 96 rows on fully resident TP2
   runs in chunks of up to 16,384 rows. A pass takes the rows of up to three full chunks, in as many chunks as the room beside the buffers
   (counted as they are allocated) holds residual streams for, about 0.56 GiB a full chunk on Nano (1.03 GiB on Flash); when a full chunk cannot fit,
   more, smaller chunks share it. Each layer stages its experts once for the pass while each chunk keeps its own residual
   streams and positions. If even one chunk cannot fit, the engine halves its width and tries to fit the extra streams
   again at that width.
-  A final tail of up to that many rows stays on the decode windows. `--reproducible` and `--diag-tier-frozen` keep the 320 rows
-  beside a peer too.
+  A final tail of up to that many rows stays on the decode windows. `--reproducible` keeps the 320 rows on fully resident TP2
+  and, with `--diag-tier-frozen`, beside a peer too.
   A last piece above that, of up to 4,096 rows, is not counted among the three chunks: it joins the read's last pass as one more
   chunk, with a stream of its own sized to it (at most about 0.14 GiB on Nano, 0.26 GiB on Flash), so it does not make a pass, and a sweep of the staging, of its own.
   With every off-card expert in RAM on one card, a read of at most one chunk (also a tail that joins no pass) can be a
   routed read. Each layer's choices come back to the host first. The experts with the most rows are copied in and the CPU
   pool computes the others from RAM, as it does for a decode window, split by the measured link and pool times so that
-  both end together. The expert copies on the card stay where they are. The engine reads a prompt this way when the times
+  both end together. While the card works towards a layer's choices the link already brings the experts that layer most likely
+  needs, by the reads before, as many as fit into the time the link was free there. The mixer beside the experts reads the same
+  input, so it runs while they arrive.
+  The expert copies on the card stay where they are. The engine reads a prompt this way when the times
   it measured (the link, the pool, the card) and the experts its earlier reads chose put it below the time to copy every
-  off-card expert in. A slow link makes that true for most reads, a fast one for short reads only. Until a read was routed
-  the engine has only a pass's time to go by, which holds the copies too: reads that are all of one length can stay passes.
-  A length the estimate refuses is tried again now and then. The choices, the rows and the pool's results need about 160 MiB of
+  off-card expert in. A pass's copies have their own measured time, as they run back to back, and what the last pass borrowed from the
+  card's copies counts among them. A slow link makes that true for most reads, a fast one for short reads only. Until a read was routed
+  the engine has only a pass's time to go by, which holds the copies too: so the first read of up to 2,048 rows is tried as one,
+  once the pool has computed anything, which the first reply after a start sees to. A length the estimate refuses is tried again now
+  and then. The choices, the rows and the pool's results need about 160 MiB of
   RAM, which the start takes once from what the experts leave above the reserve, and `--gpu-plan` counts there. No expert gives up
   its place for it: with less left the log says so and every read copies the off-card experts in. So does every read of a start
   that held all experts on the card, also when the KV later takes some of their places, and of a card that shares the host's memory.
@@ -123,7 +128,8 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   card, windows skip the host hand-off and the copy of routing choices to the CPU. If the tier gives up slots,
   subsequent windows resume the hand-off as needed. Fully resident windows count one hit per selected
   expert per verification row, including rejected rows. The host path counts each distinct expert once
-  per layer and window. Absolute lookup counts can therefore differ with drafting. Rows routed to the CPU pool go
+  per layer and window. Absolute lookup counts can therefore differ with drafting. The card itself counts the
+  fully resident windows for the console's expert map. Rows routed to the CPU pool go
   through mapped memory while the card computes its own. When there is room for copies, experts a conversation keeps
   routing to can replace cached copies of experts it stopped using.
   For sustained drafting on one discrete GPU with automatic placement, spare VRAM can
@@ -177,20 +183,25 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   positions 1.60 GiB, 1,048,576 positions 6.39 GiB, besides about 204 MiB of fixed slot state at 16 rows) and 9.0 KiB
   on Flash (16,384 positions 144 MiB, 262,144 positions 2.25 GiB, 1,048,576 positions 9.02 GiB, besides about 353 MiB
   of fixed slot state at 16 rows, or 495 MiB at 32 rows).
-  `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8. With one slot on one card,
-  beside a peer, or in tensor mode, automatic expert copies can use the space for cells beyond 32768 positions until
-  the conversation needs it (a peer primary only when its card supports lazy VMM backing for the KV array). The
+  `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8. When parking a
+  conversation previously restored into the same slot and retained buffers fit the cache budget and host RAM floor,
+  Mistral 5 reuses the restored cell buffers up to 16 tokens before the prior tail (covering the MTP row rewritten at
+  `pos - 1`) and copies only the tail delta, in both `--kv-resident host` and packed VRAM layouts. With one slot on one card or
+  in tensor mode, or beside a peer, automatic expert copies can use the space for cells beyond 32768 positions a slot until
+  a conversation needs it (a peer primary only when its card supports lazy VMM backing for the KV array). The
   engine checks that the full context fits at startup. Fixed placements and expert homes still reserve the full amount.
   Extra copies can speed up decode, but reclaiming their space for a long prompt can delay the first token.
-- **Host KV (`--kv-resident host`):** single-card mode only (not `--gpu-mode peer` or `tensor`); keeps the small indexer
-  keys in VRAM and backs the larger SDSA KV rows in host NUMA VMM (or mapped pinned host memory when host NUMA VMM is
-  unavailable), staging them incrementally during prompt prefill and caching hot attended rows in a fixed GPU CLOCK slot
-  pool (`SdsaKvStream`: `163.4 MiB` total across the 13 sparse attention layers on Flash with MTP) during decode, with
-  bitwise-exact attention output against VRAM KV. At `--max-context 1048576` with `--kv fp8`, this moves `5.12 GiB`
-  (`5,248 MiB`) of KV rows to host RAM on Nano (with MTP; `4.12 GiB` without MTP) and `7.19 GiB` (`7,360 MiB`) on Flash
-  (keeping `1,872 MiB` of aligned indexer keys, the `163.4 MiB` CLOCK pool, and fixed slot state in VRAM), preserving `+19`
-  resident expert homes per layer on a 96 GiB card (`154` vs `135`). At short context (`< 7K`) VRAM KV holds more dynamic
-  expert copy slots, while at deep context (`131K`) `--kv-resident host` matches or edges out `256K` VRAM KV on decode.
+- **Host KV (`--kv-resident host`):** keeps the small indexer keys in VRAM and backs the larger SDSA KV rows in host
+  NUMA VMM (or mapped pinned host memory when host NUMA VMM is unavailable), staging them incrementally during prompt
+  prefill and caching hot attended rows in a fixed GPU CLOCK slot pool (`SdsaKvStream`: `163.4 MiB` total across the 13
+  sparse attention layers on Flash with MTP) during decode, with bitwise-exact attention output against VRAM KV. At
+  `--max-context 1048576` with `--kv fp8`, this moves `5.12 GiB` (`5,248 MiB`) of KV rows to host RAM on Nano (with MTP;
+  `4.12 GiB` without MTP) and `7.19 GiB` (`7,360 MiB`) on Flash (keeping `1,872 MiB` of aligned indexer keys, the
+  `163.4 MiB` CLOCK pool, and fixed slot state in VRAM), preserving `+19` resident expert homes per layer on a 96 GiB card
+  (`154` vs `135`). With multiple slots on non-TP2 starts, the shared KV pool cap grows lazily across slots up to
+  `slots × max_context` (startup still reserves one context), so pinned host RAM grows with live conversations within the
+  host RAM budget. It is also accepted with `--gpu-mode peer` (where the peer holds only experts, with indexer keys on the
+  main GPU and SDSA rows in pinned host RAM).
 - **Reserve:** 512 MiB of the card stay free beside the copies (`--vram-reserve-mib`), for the kernels loaded at their
   first launch, the prompt products' pools and the graphs. When RAM holds all experts and only some copies fit back
   after a prompt, the tier leaves room for kernel modules without reserving the session a second time.
@@ -223,8 +234,11 @@ keeps trailing spaces and omits `</s>` so the model continues writing that reply
   the first valid call even when grammar enforcement is disabled); the reply's thinking comes back as
   `reasoning_content` and the calls as `tool_calls`, whole or streamed. `tool_choice` `required` or a named function opens the
   call for the model; `none` leaves the tools out of the prompt. When the request offers no tools, a call stays in the
-  thinking or answer as text. In a stream, each call is sent when the next call
-  starts or the reply ends. At a normal stop, missing or malformed arguments, including non-finite numbers and a key
+  thinking or answer as text. By default, in a stream, each call is sent when the next call
+  starts or the reply ends. A streaming request with `stream_tool_args: true` instead sends `tool_start` and argument
+  deltas as the model writes them. The final call is still validated; a malformed or cut call can therefore have
+  partial deltas without becoming a completed tool call. Only JSON `true` enables this; other values leave buffering in place
+  and produce one server warning. Non-streaming requests always send the validated call whole. At a normal stop, missing or malformed arguments, including non-finite numbers and a key
   repeated in one object, fall back to answer text, as does a call naming no tool of the request. If all calls were
   rejected and one swallowed a second `[TOOL_CALLS]` and `[ARGS]` control-token
   header, the server leaves the rejected calls out of the retry prompt, keeps the preceding reasoning and prose,
@@ -235,6 +249,7 @@ keeps trailing spaces and omits `</s>` so the model continues writing that reply
   as ordinary text is fine.
   The server drops a call cut short by the token cap. A call with no parameters needs an explicit `{}`.
   While a call is buffered, Chat Completions sends empty deltas and Messages sends `ping` events to keep the stream alive.
+  With `stream_tool_args: true`, the argument deltas themselves keep the stream alive.
 - Structured output: a `json_schema` response format writes the request's schema into `[MODEL_SETTINGS]` beside the effort,
   and `json_object` the schema of any object or array, as the release's tokenizer does. The grammar holds the reply to the
   format as before.
@@ -285,9 +300,11 @@ draft head is split the same way, its spare context rows on the second card. Eac
 the other (the hot ones, half the drafter's layer on each), every expert stays in pinned RAM, and the first card's CPU pool
 computes the ones neither card holds. Both cards read every token; the sums cross over P2P, or pinned host memory when CUDA
 reports no peer access (`--diag-tensor-link host|p2p` picks one). It runs one slot (`--max-running 1`), no batch windows,
-no `--vision` and no `--kv-pool`; with the drafter it needs the subset draft vocabulary (not `--draft-vocab none`). It runs
-Nano only: a Flash pack (the router's bias on the logits, the decay floor, a drafter routing after its mixer) is refused, and
-`--gpu-mode peer` runs it.
+no `--vision` and no `--kv-pool`; with the drafter it needs the subset draft vocabulary (not `--draft-vocab none`).
+For an unseeded sampled request the drafter draws its drafts from the draft-head distribution (top-4 screened
+candidates per shard) and the verifier accepts them by speculative sampling; seeded and greedy requests keep the
+top-1 draft path, so replay stays reproducible. It runs Nano only: a Flash pack (the router's bias on the logits,
+the decay floor, a drafter routing after its mixer) is refused, and `--gpu-mode peer` runs it.
 `mistral5_tp2_parity <pack>` checks it against one card (it skips without two GPUs).
 
 On Windows the RAM experts are pinned through host VMM, and the shared mapping's limit follows the cards' free memory
@@ -305,15 +322,15 @@ lookups itself. That takes more RAM (the start line "RAM expert tier" gives it);
 
 - `--max-context N`: default 8,192, 1,024 up to 1,048,576 (the model's training length; there is no scaling to go past it).
 - `--spec N`: the verify window with the MTP drafter (default 4: the anchor and three drafts); below 2 the drafter is off
-  and not loaded. With one slot and three drafts, greedy lookup can use a longer window when the KV pages are
-  already mapped. On one card it can propose up to 31 tokens from a matching suffix or a repeating sequence in
-  the reply, including cycles and numbers that advance by a constant step. Unless `--reproducible` is set,
-  a repeating row can also follow the numeric tokens in the last 2,048 prompt tokens when the previous
-  three identify a unique next numeric token. For a table with several changing fields, three completed
-  rows can identify the input columns in the last 4,096 prompt tokens. The mapping must be unique and
-  agree with the start of any unfinished row. With one or two drafts (`--spec 2` or `3`, not in tensor mode) such a
-  copy takes up to 15 tokens. The model verifies every token and keeps only the matching prefix. Sampling and
-  grammars keep the ordinary window.
+  and not loaded. A request that runs alone can use a longer window for greedy lookup when the KV pages are already mapped.
+  On one card or beside a peer it can propose up to 31 tokens (15 with several slots) from a matching suffix or a repeating
+  sequence in the reply, including cycles and numbers that advance by a constant step. In tensor mode at `--spec 2` or `3`,
+  a greedy request without a grammar or script filter can verify up to 15 repeating-series drafts (ordinary suffix copies
+  keep the one- or two-draft cap); at `--spec 4` tensor mode keeps its existing adaptive caps. On one card, unless
+  `--reproducible` is set, a repeating row can also follow the numeric tokens in the last 2,048 prompt tokens when
+  the previous three identify a unique next numeric token, and three completed rows can identify a table's input
+  columns in the last 4,096 prompt tokens (the mapping must be unique and agree with the start of any unfinished
+  row). The model verifies every token and keeps only the matching prefix. Sampling and grammars keep the ordinary window.
 - `--kv fp8|int8`: the attention cache's rows (default fp8).
 - `--kv-resident 0|host`: keep sparse attention KV rows in VRAM (`0`, default) or in host RAM (`host`, single card only)
   backed by the GPU CLOCK slot cache (`SdsaKvStream`).

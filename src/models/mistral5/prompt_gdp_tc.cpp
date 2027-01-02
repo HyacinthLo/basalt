@@ -50,7 +50,7 @@ bool PromptPath::alloc_gdp_tc_buf(bool protect, bool loan_ok, uint64_t loan_pool
         if (!b) return 0;
         const uint64_t own = core::cuda_malloc_bytes(b);
         for (int attempt = 0; attempt < 2; ++attempt) {
-            const GdpTcPlan tp = plan_gdp_tc(loan_ok, b, own, loan_pool, spare);
+            const GdpTcPlan tp = plan_gdp_tc(b, own, loan_ok ? loan_pool : 0, spare);
             if (tp.mode == GdpTcMode::None) return 0;
             if (tp.mode == GdpTcMode::Owned) {
                 bool p_ok = true;

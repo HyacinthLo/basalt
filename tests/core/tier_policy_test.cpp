@@ -238,9 +238,24 @@ int main() {
     }
 
     // the adaptive controller rounds to the nearest miss above the even split, ramps fast for its first observations,
+    // keeps a lone pinned miss on the CPU until kBusShareSingle (agreeing across ramp-up and ramp-down float paths),
     // and keeps the floor at or below the even split
     CHECK(adaptive_bus_count(1, 0, 0.50f) == 0);
-    CHECK(adaptive_bus_count(1, 0, 0.60f) == 1);   // a single pinned miss goes over the bus once PCIe proved faster
+    CHECK(adaptive_bus_count(1, 0, 0.60f) == 0);
+    CHECK(adaptive_bus_count(1, 0, 0.75f) == 0);
+    CHECK(adaptive_bus_count(1, 0, kBusShareSingle) == 1);   // lone pinned miss moves to PCIe once bus dominates
+    {
+        float up = kBusShareInit;
+        for (uint32_t i = 0; i < 12; ++i) up = update_bus_share(up, false, i);
+        float down = kBusShareMax;
+        for (uint32_t i = 0; i < 30; ++i) down = update_bus_share(down, true, kBusShareFastObs + i);
+        CHECK(adaptive_bus_count(1, 0, up) == 1);
+        CHECK(adaptive_bus_count(1, 0, down) == 1);
+        CHECK(cold_bus_split(1, 0, up, false).copies == 1);
+        CHECK(cold_bus_split(1, 0, down, false).copies == 1);
+        CHECK(cold_bus_split(1, 0, 0.75f, false).copies == 0);
+        CHECK(!cold_bus_split(1, 0, up, true).observe);
+    }
     CHECK(adaptive_bus_count(6, 0, 0.95f) == 6);   // fast PCIe + slow CPU: every miss on the bus
     CHECK(adaptive_bus_count(4, 0, 0.95f) == 4);
     CHECK(adaptive_bus_count(6, 0, 0.60f) == 4);   // nearest, not floor (3.6 rounds to 4)
@@ -773,131 +788,7 @@ int main() {
                 CHECK(lead_dup_in_layer(base, h.ram, h.peer, places) == want);
             }
     }
-    // the estimate is the load's count: both sums equal the experts the card's slots take past the RAM head
-    {
-        const int base[] = {285, 285, 285, 255, 273, 261, 202, 196, 219, 166, 178, 166, 184, 172, 202,
-                            148, 196, 160, 214, 202, 190, 148, 160, 160, 166, 166, 196, 214, 383};
-        const Homes h = plan_homes(512, 0, 406, 106, 208);
-        int total = 0, check = 0;
-        for (int b : base) {
-            total += lead_dup_in_layer(b, h.ram, h.peer, 208);
-            check += std::max(0, std::min(b, 208) - h.ram);
-        }
-        CHECK(total == check);
-        // layers differ, so a uniform count (every layer at the widest) is not the load's count
-        CHECK(total < (int) (sizeof(base) / sizeof(base[0])) * 102);
-        // a layer with fewer slots than the head adds nothing
-        CHECK(lead_dup_in_layer(100, h.ram, h.peer, 208) + lead_dup_in_layer(285, h.ram, h.peer, 208) == 102);
-    }
-    // the free RAM bounds the duplicate: the most places whose bytes fit, from the head up to what is wanted
-    {
-        const int base[] = {285, 255, 202, 166, 383};
-        const auto bytes_for = [&](int places) {
-            uint64_t sum = 0;
-            for (int b : base) sum += (uint64_t) lead_dup_in_layer(b, 106, 406, places) * 3342336ull;
-            return sum;
-        };
-        CHECK(lead_places_fit(106, 208, 0, bytes_for) == 106);                         // no room: none
-        CHECK(lead_places_fit(106, 208, ~0ull, bytes_for) == 208);                     // room to spare: all wanted
-        CHECK(lead_places_fit(106, 208, bytes_for(150), bytes_for) == 150);            // exactly 150 places
-        CHECK(lead_places_fit(106, 208, bytes_for(150) - 1, bytes_for) == 149);        // a byte short: one fewer
-        CHECK(lead_places_fit(106, 208, bytes_for(208) + 1, bytes_for) == 208);
-        CHECK(lead_places_fit(106, 106, ~0ull, bytes_for) == 106);                     // nothing wanted past the head
-        CHECK(lead_places_fit(106, 50, ~0ull, bytes_for) == 106);                      // never below the head
-    }
-    // the seed and the restore stamp with the hottest newest, so a lend keeps the hottest and a take-back returns them first
-    {
-        const uint64_t top = 1000;
-        std::vector<uint64_t> st;
-        for (int64_t put = 0; put < 208; ++put) st.push_back(seed_stamp(top, put));
-        CHECK(st.front() == top && st.back() == top - 207);
-        for (size_t i = 1; i < st.size(); ++i) CHECK(st[i] < st[i - 1]);
-        std::vector<int> order(st.size());
-        for (size_t i = 0; i < order.size(); ++i) order[i] = (int) i;
-        std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return st[(size_t) a] > st[(size_t) b]; });
-        for (size_t i = 0; i < order.size(); ++i) CHECK(order[i] == (int) i);   // newest first is rank order
-        CHECK(seed_stamp(3, 5) >= 1);   // never 0, which bulk_place reads as no stamp
-    }
-    // prompt-share tuning budget preserves per-card asymmetric reserves before growing above base_peer
-    {
-        constexpr uint64_t MiB = 1ull << 20;
-        const uint64_t base_peer = 400 * MiB, acc_keep = 400 * MiB;
-        // Two peers with identical 2,600 MiB free VRAM and asymmetric reserves {450 MiB, 2,600 MiB}:
-        // peer 0 can grow above base_peer while leaving 450 + 400 MiB free; peer 1 is capped at base_peer.
-        const uint64_t b0 = peer_share_tune_budget(2600 * MiB, base_peer, 450 * MiB, acc_keep, 0);
-        const uint64_t b1 = peer_share_tune_budget(2600 * MiB, base_peer, 2600 * MiB, acc_keep, 0);
-        CHECK(b0 == 2150 * MiB);
-        CHECK(b1 == base_peer);
-        // When post-pin free VRAM is already below the pre-pin reserve, candidates <= base_peer still fit (freeing VRAM)
-        // while keeping acc_keep intact, and growth above base_peer stays blocked.
-        const uint64_t b_tight = peer_share_tune_budget(359 * MiB, 404 * MiB, 600 * MiB, acc_keep, 0);
-        CHECK(b_tight == 363 * MiB && b_tight < 404 * MiB);
-        // Prefill keep adds to both acc_keep and grow_keep without double counting.
-        const uint64_t b_pf = peer_share_tune_budget(2600 * MiB, base_peer, 450 * MiB, acc_keep, 200 * MiB);
-        CHECK(b_pf == 1950 * MiB);
-        // Extreme shortage yields 0.
-        CHECK(peer_share_tune_budget(100 * MiB, 200 * MiB, 600 * MiB, acc_keep, 0) == 0);
-    }
-    // ext_lend_cut_fits: rejects cuts whose spilled non-loan allocations exceed free VRAM above free_floor
-    // (cross-region straddling regression: Flash 422B nsys 16K and 1M VRAM pp16384).
-    {
-        constexpr uint64_t MiB = 1ull << 20;
-        constexpr uint64_t kFloor = 512 * MiB;
-        constexpr uint64_t kSlot = 11698176ull;
-        constexpr uint64_t kStageRoom = 32 * MiB;
-        // Exact nsys 16K straddling shape: free=1360 MiB (beside=848 MiB), loan=11612 MiB, staging=7832 MiB.
-        // Without spill check, total avail=12460 >= base_need(4530)+staging(7832)=12362 passes, even when a
-        // 2115 MiB work block spills out of loan and exceeds both beside (848 MiB) and total free_b (1360 MiB).
-        const uint64_t stg_nsys = 2ull * 351ull * kSlot;
-        CHECK(ext_lend_cut_fits(1360 * MiB, kFloor, 11612 * MiB, 4530 * MiB, stg_nsys, stg_nsys + kStageRoom, 0));
-        CHECK(!ext_lend_cut_fits(1360 * MiB, kFloor, 11612 * MiB, 4530 * MiB, stg_nsys, stg_nsys + kStageRoom,
-                                 2115 * MiB));
-        // With largest-first packing (w.proj fits in loan, only 352 MiB w.routed spills), spill <= beside passes.
-        CHECK(ext_lend_cut_fits(1360 * MiB, kFloor, 11612 * MiB, 4530 * MiB, stg_nsys, stg_nsys + kStageRoom,
-                                352 * MiB));
-        // Exact 1M VRAM pp16384 straddling shape: free=1250 MiB (beside=738 MiB), loan=11827 MiB, most=368 (8211 MiB).
-        const uint64_t stg_1m = 2ull * 368ull * kSlot;
-        CHECK(ext_lend_cut_fits(1250 * MiB, kFloor, 11827 * MiB, 4251 * MiB, stg_1m, stg_1m + kStageRoom, 0));
-        CHECK(!ext_lend_cut_fits(1250 * MiB, kFloor, 11827 * MiB, 4251 * MiB, stg_1m, stg_1m + kStageRoom,
-                                 1983 * MiB));
-        CHECK(ext_lend_cut_fits(1250 * MiB, kFloor, 11827 * MiB, 4251 * MiB, stg_1m, stg_1m + kStageRoom,
-                                330 * MiB));
-        // Spill right at beside passes; one byte past beside fails so free_floor stays intact.
-        CHECK(ext_lend_cut_fits(1250 * MiB, kFloor, 11827 * MiB, 4251 * MiB, stg_1m, stg_1m + kStageRoom, 738 * MiB));
-        CHECK(!ext_lend_cut_fits(1250 * MiB, kFloor, 11827 * MiB, 4251 * MiB, stg_1m, stg_1m + kStageRoom,
-                                 738 * MiB + 1));
-        // Even when free_b < free_floor (beside == 0), zero spill passes once loan covers base + staging + floor gap.
-        CHECK(ext_lend_cut_fits(256 * MiB, kFloor, 13000 * MiB, 4530 * MiB, stg_nsys, stg_nsys + kStageRoom, 0));
-        CHECK(!ext_lend_cut_fits(256 * MiB, kFloor, 13000 * MiB, 4530 * MiB, stg_nsys, stg_nsys + kStageRoom, 1));
-        // Two-bin simulation sweep: with spill check + largest-first order, every free_b in [512, 4800] MiB picks
-        // a cut whose spilled bytes strictly fit in beside (zero OOMs across 1-chunk and 2-chunk passes).
-        const uint64_t lfd[] = {2115 * MiB, 1056 * MiB, 352 * MiB, 352 * MiB, 64 * MiB, 64 * MiB, 64 * MiB, 32 * MiB};
-        for (int extra_streams : {0, 1}) {
-            for (uint64_t free_mib = 512; free_mib <= 4800; free_mib += 64) {
-                const uint64_t fb = free_mib * MiB;
-                const uint64_t bes = fb > kFloor ? fb - kFloor : 0;
-                const uint64_t base_need = 4403 * MiB + (uint64_t) extra_streams * 1056 * MiB;
-                uint64_t chosen_loan = 0, chosen_spill = ~0ull;
-                for (uint64_t borrowed = 1; borrowed <= 1332; ++borrowed) {
-                    const uint64_t loan = borrowed * kSlot;
-                    uint64_t left = loan, spill = 0;
-                    auto take = [&](uint64_t sz) {
-                        if (sz <= left) left -= sz;
-                        else spill += sz;
-                    };
-                    take(stg_nsys + 4096);
-                    for (uint64_t b : lfd) take(b);
-                    for (int s = 0; s < extra_streams; ++s) take(1056 * MiB);
-                    if (ext_lend_cut_fits(fb, kFloor, loan, base_need, stg_nsys, stg_nsys + kStageRoom, spill)) {
-                        chosen_loan = loan;
-                        chosen_spill = spill;
-                        break;
-                    }
-                }
-                CHECK(chosen_loan > 0 && chosen_spill <= bes);
-            }
-        }
-    }
+#include "tier_policy_test_extra.inc"
 
     if (g_fail) return 1;
     std::printf("tier_policy_test: ok\n");
